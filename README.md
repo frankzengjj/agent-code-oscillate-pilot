@@ -1,0 +1,83 @@
+# Do agent hierarchies make code oscillate? Pilot
+
+Pilot for a study of whether nesting depth in multi-agent coding systems causes agents to undo each
+other's work over long-horizon maintenance. It compares two conditions on 3 [SWE-CI](https://github.com/SKYLENAGE-AI/SWE-CI)
+tasks × 2 replicates:
+
+| ID | Topology | Max depth | Agents per epoch | Workspace |
+|---|---|---|---|---|
+| C0 | Single agent | 0 | 1 | shared |
+| C3 | Nested | 2 | up to 7 (3 children per spawn) | worktree per agent, merged back |
+
+C1, C2 and C4 from the proposal are defined in `pilot/config.py` too, so the main study can reuse the harness.
+
+The pilot answers two questions before the main runs are paid for:
+
+1. **Do agents really nest?** Share of C3 runs and epochs that reach depth 2. If they don't, rerun with
+   `spawn_mode=forced` (scripted spawning).
+2. **Is oscillation frequent enough to measure?** Cross-agent undo events per run. Fewer than about 20 per
+   run means the main study is underpowered at this scale.
+
+It also measures cost per run, which sets how many repos and seeds the main study can afford.
+
+## How a run works
+
+Each run follows SWE-CI's CI loop for up to `max_epochs` epochs:
+
+1. Run the target commit's tests on the current code inside the task's Docker image.
+2. Give a root agent the tests that should pass but don't.
+3. The root agent works with bash and file tools. In C3 it also has `spawn_agents`; sub-agents get only
+   the instructions their parent writes, work in their own git worktree, and are merged back when they finish.
+4. Run the tests again, log the epoch, repeat.
+
+All agents use the same model, effort, prompts and tools. Each epoch has one USD budget shared by every
+agent in the tree, the same in both conditions, so differences are not just extra compute.
+
+Every file change, whether made through `write_file`, `edit_file` or bash, is committed under the acting
+agent's name and logged to `edits.jsonl`. Changes to `tests/` are reverted.
+
+## Metrics (`pilot/metrics.py`)
+
+- **Undo event**: an edit deletes a non-trivial line that an earlier in-run edit added, or re-adds a line an
+  earlier edit removed. One event per (edit, earlier edit) pair. It is **cross-agent** when the two edits
+  came from different agent instances. Events are split by relation: `sibling`, `lineage` (ancestor or
+  descendant), `cousin`, `cross_epoch` and `self`.
+- **Same-line churn**: lines touched 2+ times within 3 epochs.
+- **Depth**: maximum depth reached, and effective depth (deepest level whose agents edited code or delegated).
+- **ANC**: SWE-CI's average normalized change in passing target tests.
+- **Cost**: tokens and USD from every API call.
+
+This detector is deliberately simple. The main study should validate it on hand-labelled events.
+
+## Setup
+
+1. Add a repository secret named `ANTHROPIC_API_KEY` (Settings → Secrets and variables → Actions).
+2. Actions → **pilot** → Run workflow. Defaults: auto-pick 3 tasks, `["C0","C3"]`, seeds `[1,2]`,
+   `claude-opus-5-5` at `high` effort, 6 epochs, $1.00 per epoch, 4 jobs at a time.
+3. Each cell is one job (6-hour GitHub limit; the harness stops starting epochs after 320 minutes). The
+   **report** job writes the table and both verdicts to the run summary and uploads `pilot-report`.
+   Each cell also uploads its logs, every agent's trajectory and a git bundle of the full history.
+
+**Cost ceiling with defaults**: 12 runs × 6 epochs × $1.00 = **$72** at most. To test the pipeline
+cheaply first, run with one task id, `seeds=[1]`, `max_epochs=1`.
+
+GitHub Actions minutes are free in public repositories. The `ci` workflow runs the offline tests (fake model,
+no Docker, no API key) on every push.
+
+## Local use
+
+```bash
+pip install -r requirements.txt
+python -m pytest -q tests                       # offline
+python -m pilot.swe_ci --n 3                    # list the auto-picked tasks
+python -m pilot.run --task-id <id> --condition C3 --seed 1 --max-epochs 1   # needs Docker and an API key
+python -m pilot.report runs
+```
+
+## Known limits
+
+- The model API has no sampling seed, so "seed" is a replicate label (it only changes the order of the
+  failing-test list).
+- Refusal fallbacks to another model are off, so one model does all the work; refusals end the agent and are logged.
+- Merge conflicts are not auto-resolved: the merge is aborted and the parent sees the child's diff.
+- The test list uses JUnit names (`tests.test_x::test_name`), not pytest node ids.

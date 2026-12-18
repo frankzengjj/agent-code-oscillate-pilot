@@ -1,0 +1,140 @@
+name: pilot
+# Runs the pilot: every (task, condition, seed) cell is one job, then a report job
+# aggregates them. Start it from the Actions tab with "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      task_ids:
+        description: "SWE-CI task ids, comma-separated (blank = auto-pick 3 with moderate test gaps)"
+        default: ""
+      conditions:
+        description: "Conditions as a JSON list"
+        default: '["C0","C3"]'
+      seeds:
+        description: "Replicates as a JSON list"
+        default: "[1,2]"
+      model:
+        description: "Model id (same for every agent)"
+        default: "claude-opus-5-5"
+      effort:
+        description: "Effort level"
+        default: "high"
+      max_epochs:
+        description: "CI-loop epochs per run"
+        default: "6"
+      epoch_budget_usd:
+        description: "Model spend cap per epoch, shared by all agents (matched across conditions)"
+        default: "1.0"
+      spawn_mode:
+        description: "natural = agents choose to delegate; forced = scripted spawning fallback"
+        default: "natural"
+      max_parallel:
+        description: "Jobs running at once (keep low to stay inside API rate limits)"
+        default: "4"
+permissions:
+  contents: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tasks: ${{ steps.pick.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - id: pick
+        env:
+          TASK_IDS: ${{ inputs.task_ids }}
+        run: |
+          python -m pilot.swe_ci --out data --n 3 --task-ids "$TASK_IDS" | tee select.log
+          echo "tasks=$(grep '^TASKS=' select.log | cut -d= -f2-)" >> "$GITHUB_OUTPUT"
+          { echo "### Selected tasks"; echo '```'; grep -v '^TASKS=' select.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  run:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        task: ${{ fromJSON(needs.select.outputs.tasks) }}
+        condition: ${{ fromJSON(inputs.conditions) }}
+        seed: ${{ fromJSON(inputs.seeds) }}
+    name: ${{ matrix.task }} / ${{ matrix.condition }} / seed ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Free disk space for the task image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+      - run: pip install -r requirements.txt
+      - run: |
+          git config --global user.name pilot
+          git config --global user.email pilot@example.com
+      - name: Run cell
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TASK: ${{ matrix.task }}
+          COND: ${{ matrix.condition }}
+          SEED: ${{ matrix.seed }}
+          MODEL: ${{ inputs.model }}
+          EFFORT: ${{ inputs.effort }}
+          EPOCHS: ${{ inputs.max_epochs }}
+          BUDGET: ${{ inputs.epoch_budget_usd }}
+          SPAWN: ${{ inputs.spawn_mode }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then echo "::error::Add the ANTHROPIC_API_KEY repository secret"; exit 1; fi
+          python -m pilot.run --task-id "$TASK" --condition "$COND" --seed "$SEED" \
+            --model "$MODEL" --effort "$EFFORT" --max-epochs "$EPOCHS" --epoch-budget-usd "$BUDGET" \
+            --spawn-mode "$SPAWN" --deadline-min 320 --out runs
+      - name: Pack logs
+        if: always()
+        run: |
+          mkdir -p out
+          for d in runs/*/; do
+            name=$(basename "$d")
+            mkdir -p "out/$name"
+            cp -r "$d/run/logs" "$d/run/trajectories" "out/$name/" 2>/dev/null || true
+            cp "$d/run/run.json" "$d/run/metrics.json" "out/$name/" 2>/dev/null || true
+            # full git history with per-agent authors, for later re-analysis
+            git -C "$d/run/wt/main" bundle create "$PWD/out/$name/history.bundle" --all 2>/dev/null || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: run-${{ matrix.task }}-${{ matrix.condition }}-s${{ matrix.seed }}
+          path: out
+          retention-days: 90
+
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-runs
+          pattern: run-*
+      - run: |
+          python -m pilot.report all-runs --out pilot_report.md
+          cat pilot_report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pilot-report
+          path: |
+            pilot_report.md
+            pilot_report.json
+          retention-days: 90

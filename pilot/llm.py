@@ -1,0 +1,111 @@
+"""Model access, cost accounting and a scripted fake for offline tests."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import PRICES
+
+
+def block_to_dict(block: Any) -> dict:
+    if isinstance(block, dict):
+        return block
+    if hasattr(block, "model_dump"):
+        return block.model_dump(mode="json", exclude_none=True)
+    return dict(block.__dict__)
+
+
+def usage_cost(model: str, usage: dict) -> float:
+    p_in, p_out, p_cr, p_cw = PRICES.get(model, PRICES["claude-opus-5-5"])
+    return (
+        usage.get("input_tokens", 0) * p_in
+        + usage.get("output_tokens", 0) * p_out
+        + usage.get("cache_read_input_tokens", 0) * p_cr
+        + usage.get("cache_creation_input_tokens", 0) * p_cw
+    ) / 1e6
+
+
+@dataclass
+class Budget:
+    """Shared USD budget for one epoch, across every agent in the tree."""
+    limit_usd: float
+    spent_usd: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def charge(self, usd: float) -> None:
+        with self._lock:
+            self.spent_usd += usd
+
+    @property
+    def exhausted(self) -> bool:
+        return self.spent_usd >= self.limit_usd
+
+    @property
+    def remaining(self) -> float:
+        return max(0.0, self.limit_usd - self.spent_usd)
+
+
+class LLM:
+    """Thin wrapper over the Anthropic Messages API that logs every call."""
+
+    def __init__(self, model: str, effort: str, log_path: Path, client: Any = None):
+        self.model = model
+        self.effort = effort
+        self.log_path = log_path
+        self._lock = threading.Lock()
+        if client is None:
+            import anthropic
+            client = anthropic.Anthropic(max_retries=6)
+        self.client = client
+
+    def call(self, *, system: str, tools: list[dict], messages: list[dict], agent_id: str,
+             epoch: int, budget: Budget) -> tuple[list[Any], str, dict, float]:
+        t0 = time.time()
+        resp = self.client.messages.create(
+            model=self.model,
+            max_tokens=16000,
+            system=system,
+            tools=tools,
+            messages=messages,
+            cache_control={"type": "ephemeral"},
+            output_config={"effort": self.effort},
+        )
+        usage = block_to_dict(resp.usage) if resp.usage is not None else {}
+        usage = {k: v for k, v in usage.items() if isinstance(v, (int, float))}
+        cost = usage_cost(self.model, usage)
+        budget.charge(cost)
+        with self._lock, self.log_path.open("a") as f:
+            f.write(json.dumps({
+                "agent": agent_id, "epoch": epoch, "stop_reason": resp.stop_reason,
+                "usage": usage, "cost_usd": round(cost, 6), "latency_s": round(time.time() - t0, 2),
+            }) + "\n")
+        return list(resp.content), resp.stop_reason, usage, cost
+
+
+# ---------------------------------------------------------------------------
+# Offline fake: a callable decides the next reply from (agent_id, messages).
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _FakeResp:
+    content: list
+    stop_reason: str
+    usage: dict
+
+
+class FakeClient:
+    def __init__(self, policy: Callable[[str, list[dict]], list[dict]]):
+        self.policy = policy
+        self.messages = self
+
+    def create(self, *, system: str, messages: list[dict], **_: Any) -> _FakeResp:
+        agent_id = system.split("AGENT_ID=")[1].split()[0]
+        content = self.policy(agent_id, messages)
+        stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
+        return _FakeResp(content=content, stop_reason=stop,
+                         usage={"input_tokens": 1000, "output_tokens": 100})

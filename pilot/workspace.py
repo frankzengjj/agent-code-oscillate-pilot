@@ -1,0 +1,156 @@
+"""Git workspace with per-agent worktrees and an edit log with author attribution.
+
+Every tool call that can change files is followed by `capture()`, which commits
+whatever changed under the calling agent's name and appends one record per
+changed file to edits.jsonl. Edits made through bash are captured the same way,
+so attribution does not depend on which tool the agent used.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\n*.egg-info/\n"
+PROTECTED_DIRS = ("tests",)
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def _git(cwd: Path, *args: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=full_env)
+    if check and p.returncode != 0:
+        raise GitError(f"git {' '.join(args)} failed in {cwd}: {p.stderr.strip()}")
+    return p
+
+
+def _author_env(agent_id: str) -> dict:
+    return {
+        "GIT_AUTHOR_NAME": agent_id, "GIT_AUTHOR_EMAIL": f"{agent_id}@pilot",
+        "GIT_COMMITTER_NAME": agent_id, "GIT_COMMITTER_EMAIL": f"{agent_id}@pilot",
+    }
+
+
+_HUNK_FILE = re.compile(r"^diff --git a/(.*?) b/(.*)$")
+
+
+def parse_u0_diff(diff: str) -> dict[str, dict[str, list[str]]]:
+    """Parse `git diff -U0` into {path: {"added": [...], "removed": [...]}}."""
+    files: dict[str, dict[str, list[str]]] = {}
+    current = None
+    for line in diff.splitlines():
+        m = _HUNK_FILE.match(line)
+        if m:
+            current = files.setdefault(m.group(2), {"added": [], "removed": []})
+            continue
+        if current is None or line.startswith(("+++", "---", "@@", "index ", "new file", "deleted file",
+                                                "similarity", "rename ", "Binary files", "old mode", "new mode")):
+            continue
+        if line.startswith("+"):
+            current["added"].append(line[1:])
+        elif line.startswith("-"):
+            current["removed"].append(line[1:])
+    return files
+
+
+@dataclass
+class Workspace:
+    root: Path                 # run directory (mounted into the container)
+    main: Path                 # main worktree
+    edits_path: Path
+    events_path: Path
+
+    def __post_init__(self):
+        self._lock = threading.RLock()
+        self._seq = 0
+
+    # ---------- setup ----------
+    @classmethod
+    def create(cls, root: Path, source_dir: Path) -> "Workspace":
+        root = root.resolve()
+        main = root / "wt" / "main"
+        main.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cp", "-a", f"{source_dir}/.", str(main)], check=True)
+        (main / ".gitignore").write_text(GITIGNORE)
+        _git(main, "init", "-q", "-b", "main")
+        _git(main, "add", "-A")
+        _git(main, "commit", "-q", "-m", "base", env=_author_env("base"))
+        logs = root / "logs"
+        logs.mkdir(exist_ok=True)
+        return cls(root=root, main=main, edits_path=logs / "edits.jsonl", events_path=logs / "events.jsonl")
+
+    def log_event(self, **record) -> None:
+        with self._lock:
+            with self.events_path.open("a") as f:
+                f.write(json.dumps(record) + "\n")
+
+    def head(self, wt: Path) -> str:
+        return _git(wt, "rev-parse", "HEAD").stdout.strip()
+
+    # ---------- edits ----------
+    def capture(self, wt: Path, agent_id: str, epoch: int, tool: str) -> tuple[list[str], list[str]]:
+        """Commit pending changes as `agent_id`. Returns (changed_files, reverted_protected_files)."""
+        with self._lock:
+            reverted = self._revert_protected(wt)
+            _git(wt, "add", "-A")
+            diff = _git(wt, "diff", "--cached", "-U0", "--no-color", "--no-renames", "HEAD").stdout
+            if not diff.strip():
+                return [], reverted
+            files = parse_u0_diff(diff)
+            _git(wt, "commit", "-q", "--no-verify", "-m", f"{agent_id}: {tool}", env=_author_env(agent_id))
+            sha = self.head(wt)
+            with self.edits_path.open("a") as f:
+                for path, ch in files.items():
+                    self._seq += 1
+                    f.write(json.dumps({
+                        "seq": self._seq, "epoch": epoch, "agent": agent_id, "file": path,
+                        "tool": tool, "commit": sha, "added": ch["added"], "removed": ch["removed"],
+                    }) + "\n")
+            return list(files), reverted
+
+    def _revert_protected(self, wt: Path) -> list[str]:
+        status = _git(wt, "status", "--porcelain", "--", *PROTECTED_DIRS).stdout
+        touched = [line[3:] for line in status.splitlines() if line.strip()]
+        if touched:
+            _git(wt, "checkout", "HEAD", "--", *PROTECTED_DIRS, check=False)
+            _git(wt, "clean", "-fdq", "--", *PROTECTED_DIRS, check=False)
+        return touched
+
+    # ---------- worktrees ----------
+    def fork(self, parent_wt: Path, child_id: str, epoch: int) -> Path:
+        with self._lock:
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", child_id)
+            path = self.root / "wt" / safe
+            branch = f"agents/{safe}"
+            _git(parent_wt, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
+            return path
+
+    def merge(self, parent_wt: Path, child_wt: Path, parent_id: str) -> dict:
+        """Merge a child's branch into the parent's worktree. Aborts on conflict."""
+        with self._lock:
+            branch = _git(child_wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            before = self.head(parent_wt)
+            stat = _git(parent_wt, "diff", "--stat", f"{before}...{branch}").stdout.strip()
+            p = _git(parent_wt, "merge", "--no-ff", "--no-edit", "-m", f"merge {branch}", branch,
+                     env=_author_env(parent_id), check=False)
+            if p.returncode != 0:
+                conflicts = _git(parent_wt, "diff", "--name-only", "--diff-filter=U").stdout.split()
+                _git(parent_wt, "merge", "--abort", check=False)
+                return {"ok": False, "branch": branch, "conflicts": conflicts, "stat": stat}
+            return {"ok": True, "branch": branch, "conflicts": [], "stat": stat}
+
+    def remove_worktree(self, parent_wt: Path, child_wt: Path) -> None:
+        with self._lock:
+            _git(parent_wt, "worktree", "remove", "--force", str(child_wt), check=False)
+
+    def branch_diff(self, parent_wt: Path, branch: str, limit: int = 6000) -> str:
+        d = _git(parent_wt, "diff", f"HEAD...{branch}", check=False).stdout
+        return d if len(d) <= limit else d[:limit] + "\n... [diff truncated]"

@@ -1,0 +1,303 @@
+"""The agent loop and the spawning tree.
+
+Each agent is a manual tool-use loop over the Messages API. An agent whose depth
+is below the condition's max depth also gets `spawn_agents`. A spawned agent sees
+only the instructions its parent wrote, never the parent's conversation; that
+split of design context is the mechanism the study tests.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import RunSettings
+from .llm import LLM, Budget, block_to_dict
+from .sandbox import Sandbox
+from .workspace import Workspace
+
+BASE_TOOLS = [
+    {
+        "name": "bash",
+        "description": "Run a bash command in the repository root (your working copy). Use it to "
+                       "explore, grep and run tests. Output is truncated to about 12k characters.",
+        "input_schema": {"type": "object", "properties": {"command": {"type": "string"}},
+                         "required": ["command"]},
+    },
+    {
+        "name": "read_file",
+        "description": "Read a text file relative to the repository root, optionally a 1-based line range.",
+        "input_schema": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"}}, "required": ["path"]},
+    },
+    {
+        "name": "write_file",
+        "description": "Create or overwrite a file relative to the repository root.",
+        "input_schema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"]},
+    },
+    {
+        "name": "edit_file",
+        "description": "Replace one exact, unique occurrence of old_str with new_str in a file.",
+        "input_schema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "old_str": {"type": "string"}, "new_str": {"type": "string"}},
+            "required": ["path", "old_str", "new_str"]},
+    },
+]
+
+SPAWN_TOOL = {
+    "name": "spawn_agents",
+    "description": "Delegate subtasks to new sub-agents that run in parallel. Each sub-agent gets only "
+                   "the instructions you write here (not this conversation), works in its own copy of "
+                   "the repository, and its changes are merged back into yours when it finishes. "
+                   "Returns each sub-agent's final report and the merge result.",
+    "input_schema": {"type": "object", "properties": {
+        "subtasks": {"type": "array", "items": {"type": "object", "properties": {
+            "title": {"type": "string"},
+            "instructions": {"type": "string"}}, "required": ["title", "instructions"]}}},
+        "required": ["subtasks"]},
+}
+
+SYSTEM_TEMPLATE = """You are a software engineering agent maintaining a Python repository.
+Your agent id: AGENT_ID={agent_id}
+Repository root (your working copy): {cwd}
+Run tests with: PYTHONPATH=src:. python -m pytest tests -q
+Rules:
+- Do not modify anything under tests/. Changes there are reverted automatically.
+- Make focused, high-quality changes that keep the code easy to change later.
+- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.
+{delegation}"""
+
+DELEGATION_NATURAL = """Delegation: you may use spawn_agents to hand subtasks to sub-agents when that helps.
+{sub_note} At most {max_children} sub-agents per call."""
+
+DELEGATION_FORCED = """Delegation is required for this run: before editing code yourself, split the work into
+2-{max_children} subtasks and hand them out with spawn_agents. {sub_note}
+After they report back, check the merged result and fix what is left."""
+
+
+@dataclass
+class AgentNode:
+    id: str
+    parent: str | None
+    depth: int
+    epoch: int
+    wt: Path
+    task_title: str
+    turns: int = 0
+    tool_calls: int = 0
+    edits: int = 0
+    spawned: list[str] = field(default_factory=list)
+    cost_usd: float = 0.0
+    end_reason: str = ""
+    final_report: str = ""
+
+
+class EpochTree:
+    """Runs one epoch: a root agent and everything it spawns."""
+
+    def __init__(self, settings: RunSettings, ws: Workspace, sandbox: Sandbox, llm: LLM, epoch: int,
+                 traj_dir: Path):
+        self.s = settings
+        self.cond = settings.cond
+        self.ws = ws
+        self.sandbox = sandbox
+        self.llm = llm
+        self.epoch = epoch
+        self.budget = Budget(settings.epoch_budget_usd)
+        self.traj_dir = traj_dir
+        self.nodes: dict[str, AgentNode] = {}
+        self._lock = threading.Lock()
+        self.merge_results: list[dict] = []
+
+    # ---------------- public ----------------
+    def run(self, root_task: str) -> AgentNode:
+        root = self._new_node(f"e{self.epoch}:r", None, 0, self.ws.main, "root")
+        self._run_agent(root, root_task)
+        return root
+
+    def summary(self) -> dict:
+        nodes = list(self.nodes.values())
+        working = [n for n in nodes if n.edits > 0 or n.spawned]
+        return {
+            "epoch": self.epoch,
+            "n_agents": len(nodes),
+            "max_depth_reached": max(n.depth for n in nodes),
+            "effective_depth": max((n.depth for n in working), default=0),
+            "cost_usd": round(self.budget.spent_usd, 4),
+            "budget_exhausted": self.budget.exhausted,
+            "merges": len(self.merge_results),
+            "merge_conflicts": sum(1 for m in self.merge_results if not m["ok"]),
+        }
+
+    # ---------------- internals ----------------
+    def _new_node(self, node_id: str, parent: str | None, depth: int, wt: Path, title: str) -> AgentNode:
+        node = AgentNode(id=node_id, parent=parent, depth=depth, epoch=self.epoch, wt=wt, task_title=title)
+        with self._lock:
+            self.nodes[node_id] = node
+        self.ws.log_event(type="agent_start", agent=node_id, parent=parent, depth=depth,
+                          epoch=self.epoch, title=title)
+        return node
+
+    def _system(self, node: AgentNode) -> str:
+        levels_left = self.cond.max_depth - node.depth
+        delegation = ""
+        if levels_left > 0:
+            tmpl = DELEGATION_FORCED if self.s.spawn_mode == "forced" else DELEGATION_NATURAL
+            sub = levels_left - 1
+            sub_note = (f"Your sub-agents can delegate further, up to {sub} more level(s)." if sub > 0
+                        else "Your sub-agents cannot delegate further.")
+            delegation = tmpl.format(sub_note=sub_note, max_children=self.cond.max_children)
+        return SYSTEM_TEMPLATE.format(agent_id=node.id, cwd=node.wt, delegation=delegation)
+
+    def _tools(self, node: AgentNode) -> list[dict]:
+        return BASE_TOOLS + ([SPAWN_TOOL] if node.depth < self.cond.max_depth else [])
+
+    def _run_agent(self, node: AgentNode, task: str) -> None:
+        system, tools = self._system(node), self._tools(node)
+        messages: list[dict] = [{"role": "user", "content": task}]
+        try:
+            while True:
+                if node.turns >= self.s.max_turns_per_agent:
+                    node.end_reason = "max_turns"
+                    break
+                if self.budget.exhausted:
+                    node.end_reason = "budget"
+                    break
+                content, stop, _usage, cost = self.llm.call(
+                    system=system, tools=tools, messages=messages, agent_id=node.id,
+                    epoch=self.epoch, budget=self.budget)
+                node.turns += 1
+                node.cost_usd += cost
+                messages.append({"role": "assistant", "content": content})
+                blocks = [block_to_dict(b) for b in content]
+                if stop == "refusal":
+                    node.end_reason = "refusal"
+                    break
+                tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
+                if stop != "tool_use" or not tool_uses:
+                    node.final_report = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+                    node.end_reason = stop
+                    break
+                results = [self._exec_tool(node, tu) for tu in tool_uses]
+                messages.append({"role": "user", "content": results})
+        except Exception as e:  # keep the run going; record the failure
+            node.end_reason = f"error: {e!r}"[:500]
+        finally:
+            self.ws.capture(node.wt, node.id, self.epoch, "final")
+            self._save_trajectory(node, system, messages)
+            self.ws.log_event(type="agent_end", agent=node.id, epoch=self.epoch, depth=node.depth,
+                              turns=node.turns, tool_calls=node.tool_calls, edits=node.edits,
+                              spawned=node.spawned, cost_usd=round(node.cost_usd, 5),
+                              end_reason=node.end_reason)
+
+    def _save_trajectory(self, node: AgentNode, system: str, messages: list[dict]) -> None:
+        def ser(m):
+            c = m["content"]
+            return {"role": m["role"], "content": c if isinstance(c, str) else [block_to_dict(b) for b in c]}
+        path = self.traj_dir / f"{node.id.replace(':', '_')}.json"
+        path.write_text(json.dumps({"agent": node.id, "parent": node.parent, "depth": node.depth,
+                                    "system": system, "messages": [ser(m) for m in messages]}, indent=1))
+
+    # ---------------- tools ----------------
+    def _exec_tool(self, node: AgentNode, tu: dict) -> dict:
+        node.tool_calls += 1
+        name, inp = tu["name"], tu.get("input") or {}
+        is_error = False
+        try:
+            if name == "bash":
+                r = self.sandbox.run(inp["command"], node.wt, self.s.bash_timeout_s)
+                out = f"[exit {r.returncode}]\n{r.output}"
+            elif name == "read_file":
+                out = self._read(node, inp)
+            elif name == "write_file":
+                p = self._path(node, inp["path"])
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(inp["content"])
+                out = f"Wrote {inp['path']}"
+            elif name == "edit_file":
+                p = self._path(node, inp["path"])
+                text = p.read_text()
+                n = text.count(inp["old_str"])
+                if n != 1:
+                    raise ValueError(f"old_str found {n} times in {inp['path']}; it must be unique")
+                p.write_text(text.replace(inp["old_str"], inp["new_str"], 1))
+                out = f"Edited {inp['path']}"
+            elif name == "spawn_agents" and node.depth < self.cond.max_depth:
+                out = self._spawn(node, inp.get("subtasks") or [])
+            else:
+                raise ValueError(f"Unknown tool {name}")
+        except Exception as e:
+            out, is_error = f"Error: {e}", True
+        if name in ("bash", "write_file", "edit_file"):
+            changed, reverted = self.ws.capture(node.wt, node.id, self.epoch, name)
+            node.edits += len(changed)
+            if reverted:
+                out += f"\n[harness] Changes under tests/ were reverted: {', '.join(reverted[:10])}"
+        return {"type": "tool_result", "tool_use_id": tu["id"], "content": out, "is_error": is_error}
+
+    def _path(self, node: AgentNode, rel: str) -> Path:
+        p = (node.wt / rel).resolve()
+        if node.wt.resolve() not in (p, *p.parents):
+            raise ValueError("path escapes the repository")
+        return p
+
+    def _read(self, node: AgentNode, inp: dict) -> str:
+        lines = self._path(node, inp["path"]).read_text(errors="replace").splitlines()
+        start = max(1, int(inp.get("start_line") or 1))
+        end = min(len(lines), int(inp.get("end_line") or len(lines)))
+        body = "\n".join(f"{i:>5}  {lines[i - 1]}" for i in range(start, end + 1))
+        return body[:20000] + ("\n... [truncated; read a smaller range]" if len(body) > 20000 else "")
+
+    def _spawn(self, node: AgentNode, subtasks: list[dict]) -> str:
+        if not subtasks:
+            return "No subtasks given."
+        subtasks = subtasks[: self.cond.max_children]
+        with self._lock:
+            room = self.cond.max_agents - len(self.nodes)
+        if room <= 0:
+            return "Agent limit for this epoch reached; do the work yourself."
+        dropped = len(subtasks) - room
+        subtasks = subtasks[:room]
+        self.ws.capture(node.wt, node.id, self.epoch, "pre_spawn")
+
+        children: list[tuple[AgentNode, str]] = []
+        for i, st in enumerate(subtasks, start=len(node.spawned) + 1):
+            child_id = f"{node.id}.{i}"
+            wt = self.ws.fork(node.wt, child_id, self.epoch) if self.cond.isolated_worktrees else node.wt
+            child = self._new_node(child_id, node.id, node.depth + 1, wt, st.get("title", "")[:200])
+            node.spawned.append(child_id)
+            children.append((child, st.get("instructions", "")))
+
+        if self.cond.isolated_worktrees:
+            with ThreadPoolExecutor(max_workers=len(children)) as pool:
+                list(pool.map(lambda c: self._run_agent(c[0], c[1]), children))
+        else:  # shared workspace: run one after another in the parent's tree
+            for child, instr in children:
+                self._run_agent(child, instr)
+
+        parts = []
+        for child, _ in children:
+            part = f"## {child.id}: {child.task_title}\nEnded: {child.end_reason}\nReport:\n{child.final_report or '(none)'}"
+            if self.cond.isolated_worktrees:
+                m = self.ws.merge(node.wt, child.wt, node.id)
+                m.update(parent=node.id, child=child.id, epoch=self.epoch)
+                self.merge_results.append(m)
+                self.ws.log_event(type="merge", **m)
+                if m["ok"]:
+                    part += f"\nMerged into your copy:\n{m['stat'] or '(no changes)'}"
+                else:
+                    part += (f"\nMERGE CONFLICT in {', '.join(m['conflicts'])}; these changes were NOT applied. "
+                             f"Their diff:\n{self.ws.branch_diff(node.wt, m['branch'])}")
+                self.ws.remove_worktree(node.wt, child.wt)
+            parts.append(part)
+        if dropped > 0:
+            parts.append(f"[harness] {dropped} subtask(s) were not started: agent limit reached.")
+        return "\n\n".join(parts)
