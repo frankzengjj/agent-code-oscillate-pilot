@@ -182,11 +182,14 @@ def main() -> None:
     ap.add_argument("--max-turns-per-epoch", type=int, default=150,
                     help="model turns per epoch, shared by all agents (matched across conditions)")
     ap.add_argument("--spawn-mode", default="natural", choices=["natural", "forced"])
-    ap.add_argument("--deadline-min", type=float, default=320.0)
+    ap.add_argument("--deadline-min", type=float, default=320.0,
+                    help="no new epoch starts after this many minutes, counted from process start "
+                         "(setup such as milestone test runs included)")
     ap.add_argument("--chain-stages", type=int, default=0,
                     help="if > 1, chain this many milestones from the task's own history (long-horizon run)")
     ap.add_argument("--local", action="store_true", help="run commands on the host instead of Docker")
     args = ap.parse_args()
+    t_process = time.time()
 
     from . import swe_ci
     data = Path(args.data)
@@ -210,7 +213,7 @@ def main() -> None:
                            model=args.model, provider=args.provider, effort=args.effort, max_epochs=args.max_epochs,
                            epoch_budget_usd=args.epoch_budget_usd,
                            max_turns_per_epoch=args.max_turns_per_epoch, spawn_mode=args.spawn_mode,
-                           deadline_min=args.deadline_min,
+                           deadline_min=args.deadline_min,  # reduced by setup time below
                            extra={"task_meta": meta, "chain_stages": args.chain_stages})
     image = None if args.local else swe_ci.load_image(task_dir / "image.tar.gz")
 
@@ -243,6 +246,9 @@ def main() -> None:
               flush=True)
     # 2. Agents get a container that mounts only the worktrees (run/wt). Logs, trajectories
     #    and run metadata stay outside it, so agents can't read each other's transcripts.
+    settings.deadline_min = args.deadline_min - (time.time() - t_process) / 60
+    print(f"setup took {(time.time() - t_process) / 60:.1f} min; epochs may start for "
+          f"{settings.deadline_min:.0f} more min", flush=True)
     run_dir = work / "run"
     (run_dir / "wt").mkdir(parents=True, exist_ok=True)
     sandbox = make_sandbox(run_dir / "wt")
@@ -250,7 +256,7 @@ def main() -> None:
         metrics = run_cell(settings, start, run_dir, sandbox, stages=stages)
     finally:
         sandbox.close()
-    print(json.dumps(metrics, indent=1))
+    print(json.dumps(metrics, indent=1), flush=True)
 
 
 if __name__ == "__main__":

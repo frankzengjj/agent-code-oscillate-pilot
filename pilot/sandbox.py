@@ -126,4 +126,7 @@ class DockerSandbox(Sandbox):
             return CmdResult(124, f"[timed out after {timeout}s]", timed_out=True)
 
     def close(self) -> None:
-        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+        try:
+            subprocess.run(["docker", "rm", "-f", self.name], capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            print(f"warning: could not remove container {self.name} in 120 s", flush=True)
