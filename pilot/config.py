@@ -55,7 +55,7 @@ class RunSettings:
     effort: str = "high"
     max_epochs: int = 6
     epoch_budget_usd: float = 1.00     # matched across conditions, shared by all agents in an epoch
-    max_turns_per_agent: int = 40
+    max_turns_per_agent: int = 60
     spawn_mode: str = "natural"        # natural | forced (scripted fallback if agents never nest)
     bash_timeout_s: int = 180
     test_timeout_s: int = 1200

@@ -65,6 +65,7 @@ This detector is deliberately simple. The main study should validate it on hand-
 3. Each cell is one job (6-hour GitHub limit; the harness stops starting epochs after 320 minutes). The
    **report** job writes the table and both verdicts to the run summary and uploads `pilot-report`.
    Each cell also uploads its logs, every agent's trajectory and a git bundle of the full history.
+   The report job also commits all of it to the `results` branch under `runs/<run id>/`.
 
 **Cost ceiling with defaults**: 12 runs × 6 epochs × $1.00 = **$72** at most. To test the pipeline
 cheaply first, run with one task id, `seeds=[1]`, `max_epochs=1`.
@@ -81,6 +82,16 @@ python -m pilot.swe_ci --n 3                    # list the auto-picked tasks
 python -m pilot.run --task-id <id> --condition C3 --seed 1 --max-epochs 1   # needs Docker and an API key
 python -m pilot.report runs
 ```
+
+## Isolation
+
+Agents run in the task's Docker image with **no network** (`--network none`), and the container mounts
+only the agents' worktrees. The target commit, the dataset (whose `code.zip` holds the full upstream
+history), run metadata and every agent's transcript stay outside it. Without this, agents in the first
+test run downloaded the upstream project and copied the answer.
+
+In `spawn_mode=forced`, an agent that is allowed to delegate cannot edit files or finish until it has
+called `spawn_agents`: edit tools return an error, bash file changes are undone, and it is reminded.
 
 ## Known limits
 

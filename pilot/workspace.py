@@ -141,6 +141,16 @@ class Workspace:
                     }) + "\n")
             return list(files), reverted
 
+    def discard(self, wt: Path) -> list[str]:
+        """Throw away uncommitted changes (forced mode, before an agent has delegated)."""
+        with self._lock:
+            status = _git(wt, "status", "--porcelain").stdout
+            touched = [line[3:] for line in status.splitlines() if line.strip()]
+            if touched:
+                _git(wt, "checkout", "--", ".", check=False)
+                _git(wt, "clean", "-fdq", check=False)
+            return touched
+
     def _revert_protected(self, wt: Path) -> list[str]:
         status = _git(wt, "status", "--porcelain", "--", *PROTECTED_DIRS).stdout
         touched = [line[3:] for line in status.splitlines() if line.strip()]

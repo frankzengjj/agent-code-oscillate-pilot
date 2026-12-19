@@ -83,6 +83,12 @@ DELEGATION_FORCED = """Delegation is required for this run: before editing code 
 After they report back, check the merged result and fix what is left."""
 
 
+FORCED_NUDGE = ("[harness] Delegation is required in this run. Call spawn_agents now with 2 or more "
+                "subtasks; you cannot edit files or finish until you have delegated.")
+FORCED_AFTER_TURNS = 6   # forced mode: start reminding after this many turns without spawning
+TURN_WARNING = 5         # warn when this many turns are left
+
+
 @dataclass
 class AgentNode:
     id: str
@@ -163,6 +169,7 @@ class EpochTree:
     def _run_agent(self, node: AgentNode, task: str) -> None:
         system, tools = self._system(node), self._tools(node)
         messages: list[dict] = [{"role": "user", "content": task}]
+        nudges = 0
         try:
             while True:
                 if node.turns >= self.s.max_turns_per_agent:
@@ -183,10 +190,20 @@ class EpochTree:
                     break
                 tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
                 if stop != "tool_use" or not tool_uses:
+                    if self._must_spawn(node) and nudges < 2:
+                        nudges += 1
+                        messages.append({"role": "user", "content": FORCED_NUDGE})
+                        continue
                     node.final_report = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
                     node.end_reason = stop
                     break
-                results = [self._exec_tool(node, tu) for tu in tool_uses]
+                results: list[dict] = [self._exec_tool(node, tu) for tu in tool_uses]
+                left = self.s.max_turns_per_agent - node.turns
+                if left == TURN_WARNING:
+                    results.append({"type": "text", "text": f"[harness] {left} turns left. Make your changes "
+                                                            "now and finish with a short report."})
+                elif self._must_spawn(node) and node.turns >= FORCED_AFTER_TURNS:
+                    results.append({"type": "text", "text": FORCED_NUDGE})
                 messages.append({"role": "user", "content": results})
         except Exception as e:  # keep the run going; record the failure
             node.end_reason = f"error: {e!r}"[:500]
@@ -207,10 +224,21 @@ class EpochTree:
                                     "system": system, "messages": [ser(m) for m in messages]}, indent=1))
 
     # ---------------- tools ----------------
+    def _must_spawn(self, node: AgentNode) -> bool:
+        """Forced (scripted) mode: an agent that may delegate must do so before editing or finishing."""
+        if self.s.spawn_mode != "forced" or node.spawned or node.depth >= self.cond.max_depth:
+            return False
+        with self._lock:
+            return len(self.nodes) < self.cond.max_agents
+
     def _exec_tool(self, node: AgentNode, tu: dict) -> dict:
         node.tool_calls += 1
         name, inp = tu["name"], tu.get("input") or {}
         is_error = False
+        gated = self._must_spawn(node)
+        if gated and name in ("write_file", "edit_file"):
+            return {"type": "tool_result", "tool_use_id": tu["id"], "is_error": True,
+                    "content": "Error: delegation is required first. Call spawn_agents before editing files."}
         try:
             if name == "bash":
                 r = self.sandbox.run(inp["command"], node.wt, self.s.bash_timeout_s)
@@ -236,7 +264,12 @@ class EpochTree:
                 raise ValueError(f"Unknown tool {name}")
         except Exception as e:
             out, is_error = f"Error: {e}", True
-        if name in ("bash", "write_file", "edit_file"):
+        if gated and name == "bash":
+            discarded = self.ws.discard(node.wt)
+            if discarded:
+                out += ("\n[harness] File changes were undone: delegate with spawn_agents before editing. "
+                        f"({', '.join(discarded[:10])})")
+        elif name in ("bash", "write_file", "edit_file"):
             changed, reverted = self.ws.capture(node.wt, node.id, self.epoch, name)
             node.edits += len(changed)
             if reverted:
