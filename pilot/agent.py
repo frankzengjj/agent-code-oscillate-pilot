@@ -3,7 +3,15 @@
 Each agent is a manual tool-use loop over the Messages API. An agent whose depth
 is below the condition's max depth also gets `spawn_agents`. A spawned agent sees
 only the instructions its parent wrote, never the parent's conversation; that
-split of design context is the mechanism the study tests.
+split of design context is the mechanism the study tests. The +sib flag adds the
+parent's task and the siblings' assignments to each brief; +log adds a shared
+design log.
+
+Agent quota: the root may create max_agents - 1 descendants. A spawning agent with
+L levels below it and quota q may start k = min(max_children, q // L) children
+(at least 1), and splits its leftover quota evenly among them. So in forced mode
+every multi-agent condition builds a tree of exactly max_agents agents: C1/C2 1+6,
+C3 1+3+3, C4 1+2+2+2, whatever order parallel children happen to run in.
 """
 
 from __future__ import annotations
@@ -16,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import RunSettings
+from .design_log import LOG_RULES, LOG_TOOLS, DesignLog
 from .llm import LLM, Budget, block_to_dict
 from .sandbox import Sandbox
 from .workspace import Workspace
@@ -76,11 +85,20 @@ Rules:
 {delegation}"""
 
 DELEGATION_NATURAL = """Delegation: you may use spawn_agents to hand subtasks to sub-agents when that helps.
-{sub_note} At most {max_children} sub-agents per call."""
+{sub_note} You can start at most {k} sub-agent(s), in one spawn_agents call."""
 
 DELEGATION_FORCED = """Delegation is required for this run: before editing code yourself, split the work into
-2-{max_children} subtasks and hand them out with spawn_agents. {sub_note}
+{k} subtask(s) and hand them out with one spawn_agents call. {sub_note}
 After they report back, check the merged result and fix what is left."""
+
+SIBLING_CONTEXT = """
+
+--- Team context (shared with every sub-agent in this round) ---
+Your parent agent's own task:
+{parent_task}
+
+All subtasks handed out in this round:
+{assignments}{reports}"""
 
 
 FORCED_NUDGE = ("[harness] Delegation is required in this run. Call spawn_agents now with 2 or more "
@@ -103,20 +121,25 @@ class AgentNode:
     cost_usd: float = 0.0
     end_reason: str = ""
     final_report: str = ""
+    quota: int = 0            # descendants this agent may still create
+    task_text: str = ""
 
 
 class EpochTree:
     """Runs one epoch: a root agent and everything it spawns."""
 
     def __init__(self, settings: RunSettings, ws: Workspace, sandbox: Sandbox, llm: LLM, epoch: int,
-                 traj_dir: Path):
+                 traj_dir: Path, budget: tuple[float, int] | None = None,
+                 design_log: DesignLog | None = None):
         self.s = settings
         self.cond = settings.cond
         self.ws = ws
         self.sandbox = sandbox
         self.llm = llm
         self.epoch = epoch
-        self.budget = Budget(settings.epoch_budget_usd, settings.max_turns_per_epoch)
+        usd, turns = budget or (settings.epoch_budget_usd, settings.max_turns_per_epoch)
+        self.budget = Budget(usd, turns)
+        self.design_log = design_log if settings.design_log else None
         self.traj_dir = traj_dir
         self.nodes: dict[str, AgentNode] = {}
         self._lock = threading.Lock()
@@ -125,6 +148,7 @@ class EpochTree:
     # ---------------- public ----------------
     def run(self, root_task: str) -> AgentNode:
         root = self._new_node(f"e{self.epoch}:r", None, 0, self.ws.main, "root")
+        root.quota = self.cond.max_agents - 1 if self.cond.max_depth > 0 else 0
         self._run_agent(root, root_task)
         return root
 
@@ -138,6 +162,8 @@ class EpochTree:
             "effective_depth": max((n.depth for n in working), default=0),
             "cost_usd": round(self.budget.spent_usd, 4),
             "turns": self.budget.turns,
+            "budget_usd": round(self.budget.limit_usd, 4),
+            "budget_turns": self.budget.limit_turns,
             "budget_exhausted": self.budget.exhausted,
             "merges": len(self.merge_results),
             "merge_conflicts": sum(1 for m in self.merge_results if not m["ok"]),
@@ -152,23 +178,39 @@ class EpochTree:
                           epoch=self.epoch, title=title)
         return node
 
+    def _allowed_children(self, node: AgentNode) -> int:
+        levels_left = self.cond.max_depth - node.depth
+        if levels_left <= 0 or node.quota <= 0 or node.spawned:
+            return 0
+        return min(self.cond.max_children, max(1, node.quota // levels_left))
+
     def _system(self, node: AgentNode) -> str:
         levels_left = self.cond.max_depth - node.depth
+        k = self._allowed_children(node)
         delegation = ""
-        if levels_left > 0:
+        if k > 0:
             tmpl = DELEGATION_FORCED if self.s.spawn_mode == "forced" else DELEGATION_NATURAL
             sub = levels_left - 1
             sub_note = (f"Your sub-agents can delegate further, up to {sub} more level(s)." if sub > 0
                         else "Your sub-agents cannot delegate further.")
-            delegation = tmpl.format(sub_note=sub_note, max_children=self.cond.max_children)
+            delegation = tmpl.format(sub_note=sub_note, k=k)
+        if self.design_log is not None:
+            delegation += "\n" + LOG_RULES
         return SYSTEM_TEMPLATE.format(agent_id=node.id, cwd=node.wt, delegation=delegation)
 
     def _tools(self, node: AgentNode) -> list[dict]:
-        return BASE_TOOLS + ([SPAWN_TOOL] if node.depth < self.cond.max_depth else [])
+        tools = BASE_TOOLS + ([SPAWN_TOOL] if self._allowed_children(node) > 0 else [])
+        return tools + (LOG_TOOLS if self.design_log is not None else [])
+
+    def _brief(self, task: str) -> str:
+        if self.design_log is None:
+            return task
+        return task + "\n\nShared design log:\n" + self.design_log.render(last=40)
 
     def _run_agent(self, node: AgentNode, task: str) -> None:
+        node.task_text = task
         system, tools = self._system(node), self._tools(node)
-        messages: list[dict] = [{"role": "user", "content": task}]
+        messages: list[dict] = [{"role": "user", "content": self._brief(task)}]
         nudges = 0
         warned = False
         try:
@@ -227,10 +269,9 @@ class EpochTree:
     # ---------------- tools ----------------
     def _must_spawn(self, node: AgentNode) -> bool:
         """Forced (scripted) mode: an agent that may delegate must do so before editing or finishing."""
-        if self.s.spawn_mode != "forced" or node.spawned or node.depth >= self.cond.max_depth:
+        if self.s.spawn_mode != "forced":
             return False
-        with self._lock:
-            return len(self.nodes) < self.cond.max_agents
+        return self._allowed_children(node) > 0
 
     def _exec_tool(self, node: AgentNode, tu: dict) -> dict:
         node.tool_calls += 1
@@ -261,6 +302,13 @@ class EpochTree:
                 out = f"Edited {inp['path']}"
             elif name == "spawn_agents" and node.depth < self.cond.max_depth:
                 out = self._spawn(node, inp.get("subtasks") or [])
+            elif name == "log_decision" and self.design_log is not None:
+                e = self.design_log.append(self.epoch, node.id, str(inp.get("decision", "")),
+                                           str(inp.get("reason", "")), inp.get("reverses"))
+                self.ws.log_event(type="design_log", **e)
+                out = f"Logged as #{e['n']}."
+            elif name == "read_design_log" and self.design_log is not None:
+                out = self.design_log.render()
             else:
                 raise ValueError(f"Unknown tool {name}")
         except Exception as e:
@@ -290,32 +338,56 @@ class EpochTree:
         body = "\n".join(f"{i:>5}  {lines[i - 1]}" for i in range(start, end + 1))
         return body[:20000] + ("\n... [truncated; read a smaller range]" if len(body) > 20000 else "")
 
+    def _team_context(self, node: AgentNode, subtasks: list[dict], me: int,
+                      done: list[AgentNode]) -> str:
+        def clip(t: str, n: int) -> str:
+            return t if len(t) <= n else t[:n] + " ..."
+        lines = []
+        for j, st in enumerate(subtasks):
+            mark = "[you] " if j == me else ""
+            lines.append(f"- {mark}{st.get('title', '')}: {clip(st.get('instructions', ''), 600)}")
+        reports = ""
+        if done:
+            reports = "\n\nReports from sub-agents of this round that already finished:\n" + "\n".join(
+                f"- {d.task_title}: {clip(d.final_report or '(no report)', 800)}" for d in done)
+        return SIBLING_CONTEXT.format(parent_task=clip(node.task_text, 2500),
+                                      assignments="\n".join(lines), reports=reports)
+
     def _spawn(self, node: AgentNode, subtasks: list[dict]) -> str:
         if not subtasks:
             return "No subtasks given."
-        subtasks = subtasks[: self.cond.max_children]
+        k = self._allowed_children(node)
         with self._lock:
             room = self.cond.max_agents - len(self.nodes)
-        if room <= 0:
+        k = min(k, room)
+        if k <= 0:
             return "Agent limit for this epoch reached; do the work yourself."
-        dropped = len(subtasks) - room
-        subtasks = subtasks[:room]
+        dropped = max(0, len(subtasks) - k)
+        subtasks = subtasks[:k]
+        leftover = node.quota - len(subtasks)
+        node.quota = 0
         self.ws.capture(node.wt, node.id, self.epoch, "pre_spawn")
 
         children: list[tuple[AgentNode, str]] = []
-        for i, st in enumerate(subtasks, start=len(node.spawned) + 1):
-            child_id = f"{node.id}.{i}"
+        for j, st in enumerate(subtasks):
+            child_id = f"{node.id}.{len(node.spawned) + 1}"
             wt = self.ws.fork(node.wt, child_id, self.epoch) if self.cond.isolated_worktrees else node.wt
             child = self._new_node(child_id, node.id, node.depth + 1, wt, st.get("title", "")[:200])
+            child.quota = leftover // len(subtasks) + (1 if j < leftover % len(subtasks) else 0)
             node.spawned.append(child_id)
             children.append((child, st.get("instructions", "")))
 
+        def brief(j: int, done: list[AgentNode]) -> str:
+            instr = children[j][1]
+            return instr + (self._team_context(node, subtasks, j, done) if self.s.sibling_context else "")
+
         if self.cond.isolated_worktrees:
+            briefs = [brief(j, []) for j in range(len(children))]
             with ThreadPoolExecutor(max_workers=len(children)) as pool:
-                list(pool.map(lambda c: self._run_agent(c[0], c[1]), children))
+                list(pool.map(lambda j: self._run_agent(children[j][0], briefs[j]), range(len(children))))
         else:  # shared workspace: run one after another in the parent's tree
-            for child, instr in children:
-                self._run_agent(child, instr)
+            for j, (child, _) in enumerate(children):
+                self._run_agent(child, brief(j, [c for c, _ in children[:j]]))
 
         parts = []
         for child, _ in children:
@@ -333,5 +405,5 @@ class EpochTree:
                 self.ws.remove_worktree(node.wt, child.wt)
             parts.append(part)
         if dropped > 0:
-            parts.append(f"[harness] {dropped} subtask(s) were not started: agent limit reached.")
+            parts.append(f"[harness] {dropped} subtask(s) were not started: you may start {k} sub-agent(s).")
         return "\n\n".join(parts)

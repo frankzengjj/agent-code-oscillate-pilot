@@ -106,6 +106,13 @@ def test_chained_run_moves_through_stages(tmp_path: Path):
     assert {e["file"] for e in edits} == {"src/calc.py"}
     run = json.loads((run_dir / "run.json").read_text())
     assert [(s["stage"], s["epochs"], s["solved"]) for s in run["stages"]] == [(1, 1, True), (2, 1, True)]
+    # chain health: stage 2 brings one new test, which cannot be imported until sub() exists;
+    # both carried-over tests still pass, and by the end everything runs
+    h2 = run["stages"][1]["health"]
+    assert (h2["new"], h2["carried"], h2["carried_broken"]) == (1, 2, 0)
+    assert h2["start"]["passed"] == 2 and h2["start"]["missing"] == 1 and h2["collected_start"] == 0.667
+    assert h2["end"]["passed"] == 3 and h2["unrunnable_end"] == 0
+    assert m["chain_broken_stages"] == 0
 
 
 def test_unsolved_stage_hands_over_after_its_share_of_epochs(tmp_path: Path):
@@ -125,3 +132,8 @@ def test_unsolved_stage_hands_over_after_its_share_of_epochs(tmp_path: Path):
     assert m["status"] == "max_epochs"
     assert m["stage_by_epoch"] == [1, 1, 2, 2]
     assert m["stages_solved"] == 0
+    # sub() was never written, so test_sub.py cannot even be imported: the stage looks broken
+    run = json.loads((run_dir / "run.json").read_text())
+    h2 = run["stages"][1]["health"]
+    assert h2["start"]["missing"] == 1 and h2["unrunnable_end"] == 1.0
+    assert m["chain_broken_stages"] == 2

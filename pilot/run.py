@@ -10,11 +10,13 @@ import argparse
 import json
 import random
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 from .agent import EpochTree
-from .config import CONDITIONS, RunSettings
+from .config import RunSettings, parse_condition
+from .design_log import DesignLog
 from .llm import LLM
 from .metrics import compute_run_metrics
 from .sandbox import DockerSandbox, LocalSandbox, Sandbox
@@ -49,6 +51,48 @@ def n_passing(outcomes: dict[str, str], target_passed: set[str]) -> int:
     return sum(1 for t in target_passed if outcomes.get(t) == "passed")
 
 
+def status_counts(outcomes: dict[str, str], target: set[str]) -> dict[str, int]:
+    """How the stage's target tests fare against the agents' code. "missing" = not even
+    collected (e.g. the test module fails to import)."""
+    c = Counter(outcomes.get(t, "missing") for t in target)
+    return {k: c.get(k, 0) for k in ("passed", "failed", "error", "skipped", "missing")}
+
+
+def stage_start_health(outcomes: dict[str, str], target: set[str], prev_target: set[str] | None,
+                       prev_outcomes: dict[str, str] | None) -> dict:
+    """Chain health when a stage's tests arrive: do they still apply to the code the agents wrote?
+
+    carried_broken counts tests that were already targets, passed when the previous stage
+    ended, and fail now: the upstream test changed in a way that clashes with the agents' code.
+    """
+    counts = status_counts(outcomes, target)
+    prev_target = prev_target or set()
+    carried = target & prev_target
+    broken = sum(1 for t in carried if (prev_outcomes or {}).get(t) == "passed" and outcomes.get(t) != "passed")
+    n = max(1, len(target))
+    return {"start": counts, "new": len(target - prev_target), "carried": len(carried),
+            "carried_broken": broken,
+            "collected_start": round((n - counts["missing"]) / n, 3) if target else None}
+
+
+def yoked_budgets(c0_epochs: list[dict], min_usd: float = 0.005, min_turns: int = 10) -> dict:
+    """Per-stage epoch budgets copied from a C0 run: the mean spend and turns of C0's epochs in
+    each stage, plus a "default" (C0's mean epoch) for stages C0 never needed an epoch for."""
+    by_stage: dict[int, list[dict]] = {}
+    for ep in c0_epochs:
+        by_stage.setdefault(int(ep.get("stage", 1)), []).append(ep)
+
+    def mean(eps: list[dict]) -> list:
+        usd = sum(e["cost_usd"] for e in eps) / len(eps)
+        turns = sum(e["turns"] for e in eps) / len(eps)
+        return [round(max(min_usd, usd), 5), max(min_turns, round(turns))]
+
+    out = {str(k): mean(v) for k, v in sorted(by_stage.items())}
+    if c0_epochs:
+        out["default"] = mean(c0_epochs)
+    return out
+
+
 def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: Sandbox,
              target_passed: set[str] | None = None, llm: LLM | None = None,
              stages: list[Stage] | None = None) -> dict:
@@ -65,6 +109,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     logs = run_dir / "logs"
     llm = llm or LLM(settings.model, settings.effort, logs / "llm_calls.jsonl", provider=settings.provider)
     rng = random.Random(settings.seed)
+    design_log = DesignLog(logs / "design_log.jsonl") if settings.design_log else None
 
     def test() -> dict:
         r = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
@@ -81,14 +126,22 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
 
     si = 0
     stage_rec = {"stage": 1, "label": stages[0].label, "p_star": len(stages[0].target_passed),
-                 "p0": meta["p0"], "start_epoch": 1, "epochs": 0, "solved": False}
+                 "p0": meta["p0"], "start_epoch": 1, "epochs": 0, "solved": False,
+                 "health": stage_start_health(res["outcomes"], stages[0].target_passed, None, None)}
     allowance = max(1, settings.max_epochs // len(stages))
     just_updated = False
     (run_dir / "run.json").write_text(json.dumps(meta, indent=1))
 
     def close_stage(solved: bool) -> None:
+        target = stages[si].target_passed
         stage_rec["solved"] = solved
-        stage_rec["final_passed"] = n_passing(res["outcomes"], stages[si].target_passed)
+        stage_rec["final_passed"] = n_passing(res["outcomes"], target)
+        end = status_counts(res["outcomes"], target)
+        stage_rec["health"]["end"] = end
+        # share of the stage's tests that were still not even runnable (missing or erroring)
+        # when the stage ended: high values flag a chain the agents' code no longer fits
+        stage_rec["health"]["unrunnable_end"] = (round((end["missing"] + end["error"]) / len(target), 3)
+                                                 if target else None)
         meta["stages"].append(dict(stage_rec))
 
     epoch = 0
@@ -100,6 +153,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
             if si + 1 >= len(stages):
                 break
             close_stage(not failing)
+            prev_target, prev_outcomes = stages[si].target_passed, res["outcomes"]
             si += 1
             cur = stages[si]
             if cur.tests_dir is not None:
@@ -108,11 +162,13 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
             res = test()
             remaining = settings.max_epochs - epoch
             allowance = max(1, remaining // (len(stages) - si))
+            health = stage_start_health(res["outcomes"], cur.target_passed, prev_target, prev_outcomes)
             stage_rec = {"stage": si + 1, "label": cur.label, "p_star": len(cur.target_passed),
                          "p0": n_passing(res["outcomes"], cur.target_passed), "start_epoch": epoch + 1,
-                         "epochs": 0, "solved": False}
+                         "epochs": 0, "solved": False, "health": health}
             print(f"stage {si + 1}/{len(stages)} ({cur.label}): {stage_rec['p0']}/{stage_rec['p_star']} "
-                  f"passing at start, {allowance} epochs allowed", flush=True)
+                  f"passing at start ({health['new']} new, {health['carried_broken']} carried-over broken, "
+                  f"{health['start']['missing']} not collected), {allowance} epochs allowed", flush=True)
             continue
         if epoch >= settings.max_epochs:
             meta["status"] = "max_epochs"
@@ -133,7 +189,8 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
             tail=res["tail"][-1500:])
         just_updated = False
         n_before = n_passing(res["outcomes"], cur.target_passed)
-        tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir)
+        tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir, budget=settings.budget_for(si + 1),
+                         design_log=design_log)
         tree.run(task)
         res = test()
         n_after = n_passing(res["outcomes"], cur.target_passed)
@@ -167,7 +224,8 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run one pilot cell on an SWE-CI task")
     ap.add_argument("--task-id", required=True)
-    ap.add_argument("--condition", required=True, choices=sorted(CONDITIONS))
+    ap.add_argument("--condition", required=True,
+                    help="C0-C4, optionally with flags, e.g. C3+sib or C3+log (see pilot/config.py)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--data", default="data")
     ap.add_argument("--out", default="/tmp/pilot",
@@ -187,8 +245,12 @@ def main() -> None:
                          "(setup such as milestone test runs included)")
     ap.add_argument("--chain-stages", type=int, default=0,
                     help="if > 1, chain this many milestones from the task's own history (long-horizon run)")
+    ap.add_argument("--yoke-from", default="",
+                    help="C0 run directory (with logs/epochs.jsonl) of the same task and seed: copy its "
+                         "per-stage spend as this run's epoch budgets (spend matching)")
     ap.add_argument("--local", action="store_true", help="run commands on the host instead of Docker")
     args = ap.parse_args()
+    parse_condition(args.condition)  # fail fast on a bad id
     t_process = time.time()
 
     from . import swe_ci
@@ -215,6 +277,14 @@ def main() -> None:
                            max_turns_per_epoch=args.max_turns_per_epoch, spawn_mode=args.spawn_mode,
                            deadline_min=args.deadline_min,  # reduced by setup time below
                            extra={"task_meta": meta, "chain_stages": args.chain_stages})
+    if args.yoke_from:
+        from .metrics import read_jsonl
+        c0 = read_jsonl(Path(args.yoke_from) / "logs" / "epochs.jsonl")
+        if not c0:
+            raise SystemExit(f"--yoke-from {args.yoke_from}: no epochs.jsonl to copy budgets from")
+        settings.budget_mode = "yoked"
+        settings.stage_budgets = yoked_budgets(c0)
+        print(f"yoked budgets from C0 (stage: [usd, turns]): {settings.stage_budgets}", flush=True)
     image = None if args.local else swe_ci.load_image(task_dir / "image.tar.gz")
 
     def make_sandbox(mount: Path) -> Sandbox:

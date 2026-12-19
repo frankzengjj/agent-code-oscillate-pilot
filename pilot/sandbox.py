@@ -44,7 +44,7 @@ class Sandbox:
         report = reports_dir / f"junit-{uuid.uuid4().hex[:8]}.xml"
         cmd = (
             "PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 python -m pytest tests "
-            "-p no:cacheprovider -q --color=no --tb=no --disable-warnings "
+            "-p no:cacheprovider -q --color=no --tb=no --disable-warnings --continue-on-collection-errors "
             f"--rootdir=. --junitxml={report}"
         )
         res = self.run(cmd, cwd, timeout)

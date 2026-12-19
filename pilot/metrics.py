@@ -141,6 +141,21 @@ def anc(p0: int, p_star: int, series: list[int]) -> float | None:
     return sum(vals) / len(vals)
 
 
+def chain_health(stages: list[dict], broken_threshold: float = 0.2) -> dict:
+    """Summaries of each stage's health record (see run.stage_start_health)."""
+    hs = [st["health"] for st in stages if st.get("health")]
+    if not hs:
+        return {}
+    col = [h["collected_start"] for h in hs if h.get("collected_start") is not None]
+    unr = [h["unrunnable_end"] for h in hs if h.get("unrunnable_end") is not None]
+    return {
+        "chain_collected_start": round(sum(col) / len(col), 3) if col else None,
+        "chain_unrunnable_end": round(sum(unr) / len(unr), 3) if unr else None,
+        "chain_broken_stages": sum(1 for u in unr if u >= broken_threshold),
+        "chain_carried_broken": sum(h.get("carried_broken", 0) for h in hs),
+    }
+
+
 def anc_staged(epochs: list[dict]) -> float | None:
     """ANC for chained runs: each epoch is normalized against the p0 / p* of its own stage."""
     vals = [anc(ep["stage_p0"], ep["stage_p_star"], [ep["n_passed_after"]]) for ep in epochs
@@ -193,6 +208,13 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
         "final_gap": epochs[-1].get("gap_after") if epochs else None,
         "anc": (anc_staged(epochs) if len(meta.get("stages", [])) > 1 else
                 anc(meta["p0"], meta["p_star"], test_series) if meta.get("p_star") is not None else None),
+        "cross_agent_undo_cross_epoch": sum(1 for u in cross if u.by_epoch != u.of_epoch),
+        "cross_agent_undos_per_100_edits": round(100 * len(cross) / len(edits), 2) if edits else None,
+        "budget_mode": meta.get("settings", {}).get("budget_mode", "cap"),
+        "cost_per_epoch": round(sum(c.get("cost_usd", 0) for c in calls) / len(epochs), 4) if epochs else None,
+        "turns_per_epoch": round(sum(ep.get("turns", 0) for ep in epochs) / len(epochs), 1) if epochs else None,
+        "design_log_entries": sum(1 for e in events_log if e["type"] == "design_log"),
+        **chain_health(meta.get("stages", [])),
         "stages": len(meta.get("stages", [])) or 1,
         "stages_solved": sum(1 for st in meta.get("stages", []) if st.get("solved")),
         "stage_by_epoch": [ep.get("stage", 1) for ep in epochs],

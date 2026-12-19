@@ -1,24 +1,35 @@
 # Do agent hierarchies make code oscillate? Pilot
 
-Pilot for a study of whether nesting depth in multi-agent coding systems causes agents to undo each
-other's work over long-horizon maintenance. It compares two conditions on 3 [SWE-CI](https://github.com/SKYLENAGE-AI/SWE-CI)
-tasks × 2 replicates:
+Harness for a study of whether nesting depth in multi-agent coding systems causes agents to undo each
+other's work over long-horizon maintenance, run on [SWE-CI](https://github.com/SKYLENAGE-AI/SWE-CI) tasks
+replayed as chains of about 30 test milestones.
 
-| ID | Topology | Max depth | Agents per epoch | Workspace |
+| ID | Topology | Max depth | Agents per epoch (forced mode) | Workspace |
 |---|---|---|---|---|
 | C0 | Single agent | 0 | 1 | shared |
-| C3 | Nested | 2 | up to 7 (3 children per spawn) | worktree per agent, merged back |
+| C1 | Orchestrator-worker | 1 | 7 (1 + 6) | shared, workers run one after another |
+| C2 | Orchestrator-worker | 1 | 7 (1 + 6) | worktree per agent, merged back |
+| C3 | Nested | 2 | 7 (1 + 3 + 3) | worktree per agent, merged back |
+| C4 | Nested | 3 | 7 (1 + 2 + 2 + 2) | worktree per agent, merged back |
 
-C1, C2 and C4 from the proposal are defined in `pilot/config.py` too, so the main study can reuse the harness.
+Flags can be added to any condition id, e.g. `C3+log` or `C2+sib`:
 
-The pilot answers two questions before the main runs are paid for:
+- `+sib`, sibling context shown: a sub-agent's brief also holds its parent's own task and every
+  assignment handed out in the same round, plus the reports of siblings that already finished
+  (shared workspace only). Without it a sub-agent sees only its own instructions.
+- `+log`, shared design log: agents record structural decisions with `log_decision` (with a reason, and
+  `reverses` when undoing an earlier one). Every brief starts with the latest 40 entries, `read_design_log`
+  shows all, and the log lasts for the whole run. It is held by the harness, outside the repository.
 
-1. **Do agents really nest?** Share of C3 runs and epochs that reach depth 2. If they don't, rerun with
-   `spawn_mode=forced` (scripted spawning).
-2. **Is oscillation frequent enough to measure?** Cross-agent undo events per run. Fewer than about 20 per
-   run means the main study is underpowered at this scale.
+**Matched agent count.** Each tree may hold 7 agents. A spawning agent with L levels below it and q agents
+of quota may start min(max children, q // L) children and splits the rest of its quota among them, so in
+forced mode every multi-agent condition builds exactly 7 agents at its full depth.
 
-It also measures cost per run, which sets how many repos and seeds the main study can afford.
+**Matched spend** (`budget_mode=yoked`). Trees use their whole per-epoch budget while a single agent
+usually stops early, so a shared cap is not enough (in the DeepSeek pilot C3 spent about 3x C0). In yoked
+mode the workflow runs C0 first, and every other condition copies the C0 run of the same task and seed:
+each epoch of stage k gets the mean spend and turns of C0's epochs in stage k (floors: $0.005, 10 turns).
+The report shows each condition's spend relative to C0. `budget_mode=cap` keeps the old behaviour.
 
 ## How a run works
 
@@ -50,6 +61,15 @@ milestones that pass nothing there are skipped. SWE-CI has at most five tasks pe
 non-contiguous ranges, which is why stages come from commit history rather than from several tasks.
 In this mode the task picker downloads every `code.zip` and picks tasks from distinct repositories
 with the most test-changing commits.
+
+### Chain health
+
+When a stage's tests arrive the harness records how they fare against the code the agents wrote:
+how many are new, how many carried over from the last stage, how many carried-over tests passed before
+and fail now (the upstream test changed in a way that clashes with the agents' design), and how many
+cannot even be collected. When the stage ends it records how many are still missing or erroring. A stage
+where 20% or more of its tests are still unrunnable at the end counts as broken. Tests run with
+`--continue-on-collection-errors`, so one unimportable test module no longer hides the rest of the suite.
 
 ## Metrics (`pilot/metrics.py`)
 

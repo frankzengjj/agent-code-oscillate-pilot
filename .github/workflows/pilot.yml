@@ -8,7 +8,7 @@ on:
         description: "SWE-CI task ids, comma-separated (blank = auto-pick 3 with moderate test gaps)"
         default: ""
       conditions:
-        description: "Conditions as a JSON list"
+        description: "Conditions as a JSON list: C0-C4, optionally with +sib (sibling context shown) or +log (shared design log), e.g. C3+log"
         default: '["C0","C3"]'
       seeds:
         description: "Replicates as a JSON list"
@@ -34,6 +34,9 @@ on:
       max_parallel:
         description: "Jobs running at once (keep low to stay inside API rate limits)"
         default: "4"
+      budget_mode:
+        description: "cap = every condition gets epoch_budget_usd per epoch; yoked = C0 runs first and every other condition gets C0's actual per-stage spend (same task and seed)"
+        default: "cap"
       chain_stages:
         description: "Long-horizon runs: chain this many milestones from each task's history (0 = off); spread max_epochs over them"
         default: "0"
@@ -45,6 +48,8 @@ jobs:
     timeout-minutes: 40
     outputs:
       tasks: ${{ steps.pick.outputs.tasks }}
+      phase1: ${{ steps.phases.outputs.phase1 }}
+      phase2: ${{ steps.phases.outputs.phase2 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -68,6 +73,28 @@ jobs:
           python -m pilot.swe_ci --out data --n 3 --task-ids "$TASK_IDS" --chain-stages "$CHAIN" | tee select.log
           echo "tasks=$(grep '^TASKS=' select.log | cut -d= -f2-)" >> "$GITHUB_OUTPUT"
           { echo "### Selected tasks"; echo '```'; grep -v '^TASKS=' select.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - id: phases
+        name: Split conditions into phases (yoked mode runs C0 first)
+        env:
+          CONDS: ${{ inputs.conditions }}
+          MODE: ${{ inputs.budget_mode }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pilot.config import parse_condition
+          conds = json.loads(os.environ["CONDS"])
+          for c in conds:
+              parse_condition(c)
+          mode = os.environ["MODE"]
+          if mode not in ("cap", "yoked"):
+              raise SystemExit(f"budget_mode must be cap or yoked, not {mode}")
+          if mode == "yoked":
+              p1, p2 = ["C0"], [c for c in conds if c != "C0"]
+          else:
+              p1, p2 = conds, []
+          print("phase1=" + json.dumps(p1))
+          print("phase2=" + json.dumps(p2))
+          PY
 
   run:
     needs: select
@@ -78,9 +105,23 @@ jobs:
       max-parallel: ${{ fromJSON(inputs.max_parallel) }}
       matrix:
         task: ${{ fromJSON(needs.select.outputs.tasks) }}
-        condition: ${{ fromJSON(inputs.conditions) }}
+        condition: ${{ fromJSON(needs.select.outputs.phase1) }}
         seed: ${{ fromJSON(inputs.seeds) }}
     name: ${{ matrix.task }} / ${{ matrix.condition }} / seed ${{ matrix.seed }}
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      PROVIDER: ${{ inputs.provider }}
+      TASK: ${{ matrix.task }}
+      COND: ${{ matrix.condition }}
+      SEED: ${{ matrix.seed }}
+      MODEL: ${{ inputs.model }}
+      EFFORT: ${{ inputs.effort }}
+      EPOCHS: ${{ inputs.max_epochs }}
+      BUDGET: ${{ inputs.epoch_budget_usd }}
+      SPAWN: ${{ inputs.spawn_mode }}
+      CHAIN: ${{ inputs.chain_stages }}
+      NAME: ${{ matrix.task }}__${{ matrix.condition }}__s${{ matrix.seed }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -96,38 +137,69 @@ jobs:
           git config --global user.name pilot
           git config --global user.email pilot@example.com
       - name: Run cell
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          PROVIDER: ${{ inputs.provider }}
-          TASK: ${{ matrix.task }}
-          COND: ${{ matrix.condition }}
-          SEED: ${{ matrix.seed }}
-          MODEL: ${{ inputs.model }}
-          EFFORT: ${{ inputs.effort }}
-          EPOCHS: ${{ inputs.max_epochs }}
-          BUDGET: ${{ inputs.epoch_budget_usd }}
-          SPAWN: ${{ inputs.spawn_mode }}
-          CHAIN: ${{ inputs.chain_stages }}
-        run: |
-          if [ "$PROVIDER" = "openrouter" ] && [ -z "$OPENROUTER_API_KEY" ]; then
-            echo "::error::Add the OPENROUTER_API_KEY repository secret"; exit 1; fi
-          if [ "$PROVIDER" = "anthropic" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::error::Add the ANTHROPIC_API_KEY repository secret"; exit 1; fi
-          python -m pilot.run --task-id "$TASK" --condition "$COND" --seed "$SEED" \
-            --provider "$PROVIDER" --model "$MODEL" --effort "$EFFORT" --max-epochs "$EPOCHS" --epoch-budget-usd "$BUDGET" \
-            --spawn-mode "$SPAWN" --chain-stages "$CHAIN" --deadline-min 300 --out /tmp/pilot
+        run: .github/scripts/run_cell.sh
       - name: Pack logs
         if: always()
-        env:
-          NAME: ${{ matrix.task }}__${{ matrix.condition }}__s${{ matrix.seed }}
+        run: .github/scripts/pack_cell.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: run-${{ matrix.task }}-${{ matrix.condition }}-s${{ matrix.seed }}
+          path: out
+          retention-days: 90
+
+  run_yoked:
+    # Phase 2 of budget_mode=yoked: each cell copies the per-stage spend of its C0 twin.
+    needs: [select, run]
+    if: always() && needs.select.result == 'success' && needs.select.outputs.phase2 != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        task: ${{ fromJSON(needs.select.outputs.tasks) }}
+        condition: ${{ fromJSON(needs.select.outputs.phase2) }}
+        seed: ${{ fromJSON(inputs.seeds) }}
+    name: ${{ matrix.task }} / ${{ matrix.condition }} / seed ${{ matrix.seed }} (yoked)
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      PROVIDER: ${{ inputs.provider }}
+      TASK: ${{ matrix.task }}
+      COND: ${{ matrix.condition }}
+      SEED: ${{ matrix.seed }}
+      MODEL: ${{ inputs.model }}
+      EFFORT: ${{ inputs.effort }}
+      EPOCHS: ${{ inputs.max_epochs }}
+      BUDGET: ${{ inputs.epoch_budget_usd }}
+      SPAWN: ${{ inputs.spawn_mode }}
+      CHAIN: ${{ inputs.chain_stages }}
+      NAME: ${{ matrix.task }}__${{ matrix.condition }}__s${{ matrix.seed }}
+      YOKE_FROM: c0/${{ matrix.task }}__C0__s${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: run-${{ matrix.task }}-C0-s${{ matrix.seed }}
+          path: c0
+      - name: Free disk space for the task image
         run: |
-          d=/tmp/pilot/cell/run
-          mkdir -p "out/$NAME"
-          cp -r "$d/logs" "$d/trajectories" "out/$NAME/" 2>/dev/null || true
-          cp "$d/run.json" "$d/metrics.json" "out/$NAME/" 2>/dev/null || true
-          # full git history with per-agent authors, for later re-analysis
-          git -C "$d/wt/main" bundle create "$PWD/out/$NAME/history.bundle" --all 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+      - run: pip install -r requirements.txt
+      - run: |
+          git config --global user.name pilot
+          git config --global user.email pilot@example.com
+      - name: Run cell
+        run: .github/scripts/run_cell.sh
+      - name: Pack logs
+        if: always()
+        run: .github/scripts/pack_cell.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -136,7 +208,7 @@ jobs:
           retention-days: 90
 
   report:
-    needs: run
+    needs: [run, run_yoked]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15

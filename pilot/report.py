@@ -26,7 +26,8 @@ def fmt(x, nd=2):
 
 
 def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
-    lines = ["# Pilot report: C0 (single agent) vs C3 (depth-2 hierarchy)", ""]
+    conds = ", ".join(sorted({m["condition"] or "?" for m in runs})) if runs else ""
+    lines = [f"# Pilot report: {conds}", ""]
     if not runs:
         return "\n".join(lines + ["No runs found."])
 
@@ -43,31 +44,70 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
             ",".join(map(str, m["passed_by_epoch"])) or "–",
             fmt(m["anc"]), fmt(m["cost_usd"])]) + " |")
 
-    lines += ["", "## Check 1: do agents really nest to depth 2?", ""]
-    c3 = [m for m in runs if m["condition"] == "C3"]
-    if c3:
-        nested = [m for m in c3 if m["max_depth_reached"] >= 2]
-        share_epochs = sum(m["epochs_reaching_depth2"] for m in c3) / max(1, sum(m["epochs_run"] for m in c3))
-        ok1 = len(nested) == len(c3)
-        lines += [f"- C3 runs that reached depth 2 at least once: **{len(nested)} / {len(c3)}**",
-                  f"- Share of C3 epochs that reached depth 2: **{share_epochs:.0%}**",
-                  f"- Verdict: **{'PASS' if ok1 else 'FAIL'}**" +
-                  ("" if ok1 else " - rerun C3 with spawn_mode=forced (scripted spawning).")]
+    lines += ["", "## Check 1: do agents really nest to the condition's depth?", ""]
+    multi = [m for m in runs if not (m["condition"] or "").startswith("C0")]
+    if multi:
+        ok = [m for m in multi if m["max_depth_reached"] >= _depth(m["condition"])]
+        lines += [f"- Multi-agent runs that reached their condition's depth: **{len(ok)} / {len(multi)}**"]
+        for cond in sorted({m["condition"] for m in multi}):
+            g = [m for m in multi if m["condition"] == cond]
+            ep = sum(m["epochs_run"] for m in g)
+            lines.append(f"  - {cond}: target depth {_depth(cond)}, reached in "
+                         f"{sum(1 for m in g if m['max_depth_reached'] >= _depth(cond))}/{len(g)} runs; "
+                         f"mean agents per epoch {sum(m['agents_total'] for m in g) / max(1, ep):.1f}")
+        lines.append(f"- Verdict: **{'PASS' if len(ok) == len(multi) else 'FAIL'}**")
     else:
-        lines.append("- No C3 runs.")
+        lines.append("- No multi-agent runs.")
 
     lines += ["", f"## Check 2: are cross-agent undos frequent enough to measure (>= {threshold} per run)?", ""]
-    multi = [m for m in runs if m["condition"] != "C0"]
-    for label, group in (("C3", multi), ("C0", [m for m in runs if m["condition"] == "C0"])):
-        if group:
-            vals = [m["cross_agent_undo_events"] for m in group]
-            lines.append(f"- {label}: median {statistics.median(vals)}, range {min(vals)}-{max(vals)} "
-                         f"cross-agent undo events per run")
+    for cond in sorted({m["condition"] for m in runs}):
+        g = [m for m in runs if m["condition"] == cond]
+        vals = [m["cross_agent_undo_events"] for m in g]
+        within = [m["cross_agent_undo_within_epoch"] for m in g]
+        lines.append(f"- {cond}: median {statistics.median(vals)} (range {min(vals)}-{max(vals)}) per run; "
+                     f"within one epoch median {statistics.median(within)}")
     if multi:
         med = statistics.median(m["cross_agent_undo_events"] for m in multi)
         lines.append(f"- Verdict: **{'PASS' if med >= threshold else 'UNDERPOWERED'}**" +
                      ("" if med >= threshold else
                       " - consider more epochs per run, larger test gaps, or pooling events across repos."))
+
+    lines += ["", "## Spend matching", "",
+              "Mean model spend per epoch, and each run's total spend relative to the C0 run of the same "
+              "task and seed (1.00 = matched).", ""]
+    c0 = {(m["task_id"], m["seed"]): m for m in runs if m["condition"] == "C0"}
+    lines += ["| condition | budget mode | runs | mean epochs | $ per epoch | turns per epoch | "
+              "spend vs C0 (median) | per-epoch spend vs C0 (median) |", "|" + "---|" * 8]
+    for cond in sorted({m["condition"] for m in runs}):
+        g = [m for m in runs if m["condition"] == cond]
+        ratios, ep_ratios = [], []
+        for m in g:
+            base = c0.get((m["task_id"], m["seed"]))
+            if base and base.get("cost_usd"):
+                ratios.append((m["cost_usd"] or 0) / base["cost_usd"])
+                if base.get("cost_per_epoch") and m.get("cost_per_epoch") is not None:
+                    ep_ratios.append(m["cost_per_epoch"] / base["cost_per_epoch"])
+        lines.append("| " + " | ".join([
+            cond, ",".join(sorted({m.get("budget_mode", "cap") for m in g})), str(len(g)),
+            f"{statistics.mean(m['epochs_run'] for m in g):.1f}",
+            fmt(_mean(m.get("cost_per_epoch") for m in g), 3), fmt(_mean(m.get("turns_per_epoch") for m in g), 0),
+            fmt(statistics.median(ratios)) if ratios else "–",
+            fmt(statistics.median(ep_ratios)) if ep_ratios else "–"]) + " |")
+
+    if any("chain_collected_start" in m for m in runs):
+        lines += ["", "## Chain health", "",
+                  "Do each stage's tests still apply to the code the agents wrote? `collected` = share of a "
+                  "stage's tests that pytest could even collect when the stage began; `unrunnable at end` = "
+                  "share still not collected or erroring when it ended; broken stages = stages where that "
+                  "share was 20% or more; carried-over broken = tests that passed at the end of one stage and "
+                  "failed once the next stage's version of the tests arrived.", "",
+                  "| task | cond | seed | collected at start | unrunnable at end | broken stages | "
+                  "carried-over broken |", "|" + "---|" * 7]
+        for m in sorted(runs, key=lambda r: (r["task_id"] or "", r["condition"] or "", r["seed"] or 0)):
+            if "chain_collected_start" in m:
+                lines.append("| " + " | ".join(str(v) for v in [
+                    m["task_id"], m["condition"], m["seed"], fmt(m["chain_collected_start"]),
+                    fmt(m["chain_unrunnable_end"]), m["chain_broken_stages"], m["chain_carried_broken"]]) + " |")
 
     total = sum(m["cost_usd"] or 0 for m in runs)
     lines += ["", "## Cost", "",
@@ -77,10 +117,25 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
         g = [m for m in runs if m["condition"] == cond]
         lines.append(f"- {cond}: mean ${statistics.mean(m['cost_usd'] or 0 for m in g):.2f} per run, "
                      f"mean {statistics.mean(m['epochs_run'] for m in g):.1f} epochs")
-    lines += ["", "Undo relations (C3 only): " + json.dumps(
-        {k: sum(m["undo_by_relation"].get(k, 0) for m in c3) for k in
-         ("self", "sibling", "lineage", "cousin", "cross_epoch")}) if c3 else ""]
+    rel = ("self", "sibling", "lineage", "cousin", "cross_epoch")
+    lines += ["", "Undo relations by condition:"]
+    for cond in sorted({m['condition'] for m in multi}):
+        g = [m for m in multi if m["condition"] == cond]
+        lines.append(f"- {cond}: " + json.dumps({k: sum(m["undo_by_relation"].get(k, 0) for m in g) for k in rel}))
     return "\n".join(lines) + "\n"
+
+
+def _depth(cond: str | None) -> int:
+    from .config import parse_condition
+    try:
+        return parse_condition(cond or "C0")[0].max_depth
+    except ValueError:
+        return 0
+
+
+def _mean(vals):
+    vals = [v for v in vals if v is not None]
+    return statistics.mean(vals) if vals else None
 
 
 def main() -> None:
