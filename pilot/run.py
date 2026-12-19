@@ -39,6 +39,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     t_start = time.time()
     run_dir.mkdir(parents=True, exist_ok=True)
     ws = Workspace.create(run_dir, start_dir)
+    reports = run_dir / "wt" / ".reports"  # inside the agents' mount, so the container can write it
     traj_dir = run_dir / "trajectories"
     traj_dir.mkdir(exist_ok=True)
     logs = run_dir / "logs"
@@ -46,7 +47,8 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     rng = random.Random(settings.seed)
 
     meta = {"settings": settings.to_dict(), "status": "running", "p_star": len(target_passed)}
-    res = sandbox.run_tests(ws.main, run_dir / "reports", settings.test_timeout_s)
+    res = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
+    ws.after_harness_tests(ws.main)
     meta["p0"] = sum(1 for t in target_passed if res["outcomes"].get(t) == "passed")
     (run_dir / "run.json").write_text(json.dumps(meta, indent=1))
 
@@ -70,7 +72,8 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         n_before = sum(1 for t in target_passed if res["outcomes"].get(t) == "passed")
         tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir)
         tree.run(task)
-        res = sandbox.run_tests(ws.main, run_dir / "reports", settings.test_timeout_s)
+        res = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
+        ws.after_harness_tests(ws.main)
         n_after = sum(1 for t in target_passed if res["outcomes"].get(t) == "passed")
         rec = tree.summary() | {
             "n_passed_before": n_before, "n_passed_after": n_after,
@@ -81,6 +84,9 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         with (logs / "epochs.jsonl").open("a") as f:
             f.write(json.dumps(rec) + "\n")
         print(json.dumps(rec), flush=True)
+        for n in tree.nodes.values():
+            print(f"  agent {n.id} depth={n.depth} turns={n.turns} tools={n.tool_calls} edits={n.edits} "
+                  f"spawned={len(n.spawned)} cost=${n.cost_usd:.4f} end={n.end_reason}", flush=True)
     else:
         meta["status"] = "max_epochs"
     if not failing_targets(res["outcomes"], target_passed):
@@ -98,7 +104,8 @@ def main() -> None:
     ap.add_argument("--condition", required=True, choices=sorted(CONDITIONS))
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--data", default="data")
-    ap.add_argument("--out", default="runs")
+    ap.add_argument("--out", default="/tmp/pilot",
+                    help="work directory; keep it neutral, agents can see paths under it")
     ap.add_argument("--model", default="claude-opus-5-5",
                     help="Anthropic id; with --provider openrouter it is mapped to anthropic/<name> "
                          "unless it already contains '/'")
@@ -116,7 +123,8 @@ def main() -> None:
     rows = swe_ci.download_metadata(data)
     meta = next(r for r in rows if r["task_id"] == args.task_id)
     task_dir = swe_ci.download_task(data, args.task_id)
-    work = Path(args.out).resolve() / f"{args.task_id}__{args.condition}__s{args.seed}"
+    # Neutral path: agents see paths under it, so it must not name the task or the commits.
+    work = Path(args.out).resolve() / "cell"
     work.mkdir(parents=True, exist_ok=True)
     start, target = swe_ci.prepare_sources(task_dir, meta, work / "src")
 
@@ -124,20 +132,29 @@ def main() -> None:
                            model=args.model, provider=args.provider, effort=args.effort, max_epochs=args.max_epochs,
                            epoch_budget_usd=args.epoch_budget_usd, spawn_mode=args.spawn_mode,
                            deadline_min=args.deadline_min, extra={"task_meta": meta})
-    sandbox: Sandbox
-    if args.local:
-        sandbox = LocalSandbox()
-    else:
-        image = swe_ci.load_image(task_dir / "image.tar.gz")
-        sandbox = DockerSandbox(image, work)
+    image = None if args.local else swe_ci.load_image(task_dir / "image.tar.gz")
+
+    def make_sandbox(mount: Path) -> Sandbox:
+        return LocalSandbox() if args.local else DockerSandbox(image, mount)
+
+    # 1. Target tests in their own container: the target code is never visible to agents.
+    tsb = make_sandbox(target.parent)
     try:
-        tgt = sandbox.run_tests(target, work / "reports", settings.test_timeout_s)
-        target_passed = {t for t, o in tgt["outcomes"].items() if o == "passed"}
-        print(f"target passes {len(target_passed)} / {tgt['n_total']} tests", flush=True)
-        if not target_passed:
-            raise SystemExit("Target commit passes no tests in this environment; check the task setup.\n"
-                             + tgt["tail"])
-        metrics = run_cell(settings, start, work / "run", sandbox, target_passed)
+        tgt = tsb.run_tests(target, work / "src" / "reports", settings.test_timeout_s)
+    finally:
+        tsb.close()
+    target_passed = {t for t, o in tgt["outcomes"].items() if o == "passed"}
+    print(f"target passes {len(target_passed)} / {tgt['n_total']} tests", flush=True)
+    if not target_passed:
+        raise SystemExit("Target commit passes no tests in this environment; check the task setup.\n"
+                         + tgt["tail"])
+    # 2. Agents get a container that mounts only the worktrees (run/wt). Logs, trajectories
+    #    and run metadata stay outside it, so agents can't read each other's transcripts.
+    run_dir = work / "run"
+    (run_dir / "wt").mkdir(parents=True, exist_ok=True)
+    sandbox = make_sandbox(run_dir / "wt")
+    try:
+        metrics = run_cell(settings, start, run_dir, sandbox, target_passed)
     finally:
         sandbox.close()
     print(json.dumps(metrics, indent=1))

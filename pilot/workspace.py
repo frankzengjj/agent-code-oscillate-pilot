@@ -78,14 +78,39 @@ class Workspace:
         root = root.resolve()
         main = root / "wt" / "main"
         main.parent.mkdir(parents=True, exist_ok=True)
+        if main.exists():
+            raise FileExistsError(f"{main} already exists; use a fresh run directory")
         subprocess.run(["cp", "-a", f"{source_dir}/.", str(main)], check=True)
-        (main / ".gitignore").write_text(GITIGNORE)
+        gi = main / ".gitignore"
+        gi.write_text((gi.read_text() + "\n" if gi.exists() else "") + GITIGNORE)
         _git(main, "init", "-q", "-b", "main")
         _git(main, "add", "-A")
         _git(main, "commit", "-q", "-m", "base", env=_author_env("base"))
         logs = root / "logs"
         logs.mkdir(exist_ok=True)
         return cls(root=root, main=main, edits_path=logs / "edits.jsonl", events_path=logs / "events.jsonl")
+
+    def after_harness_tests(self, wt: Path) -> list[str]:
+        """Called after the harness itself runs the tests, when all agent work is committed.
+
+        Files the test run generated (parser tables, caches...) are not agent edits:
+        untracked ones are added to the shared exclude file, tracked ones are restored.
+        """
+        with self._lock:
+            untracked = _git(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n")
+            untracked = [u for u in untracked if u.strip()]
+            if untracked:
+                common = Path(_git(wt, "rev-parse", "--git-common-dir").stdout.strip())
+                if not common.is_absolute():
+                    common = wt / common
+                exclude = common / "info" / "exclude"
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                with exclude.open("a") as f:
+                    f.write("\n".join("/" + u for u in untracked) + "\n")
+            _git(wt, "checkout", "--", ".", check=False)
+            if untracked:
+                self.log_event(type="harness_generated_files", files=untracked[:200])
+            return untracked
 
     def log_event(self, **record) -> None:
         with self._lock:

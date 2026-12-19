@@ -88,6 +88,9 @@ def test_c0_never_spawns(tmp_path: Path):
     (start / "tests").mkdir()
     (start / "src" / "calc.py").write_text(CALC + "\ndef mul(a, b):\n    return a * b\n")
     (start / "tests" / "test_calc.py").write_text(TESTS)
+    # a test run that writes a generated file, like pycparser's parser tables
+    (start / "tests" / "conftest.py").write_text(
+        "import time, pathlib\npathlib.Path('parser.out').write_text(str(time.time()))\n")
     seen_tools = []
 
     def single(agent, messages):
@@ -108,5 +111,7 @@ def test_c0_never_spawns(tmp_path: Path):
     m = run_cell(settings, start, run_dir, LocalSandbox(),
                  {"tests.test_calc::test_add", "tests.test_calc::test_mul"}, llm=llm)
     assert all("spawn_agents" not in ts for ts in seen_tools)
+    edits = [json.loads(l) for l in (run_dir / "logs" / "edits.jsonl").read_text().splitlines()]
+    assert {e["file"] for e in edits} == {"src/calc.py"}  # parser.out is the harness's, not the agent's
     assert m["agents_total"] == 1 and m["max_depth_reached"] == 0
     assert m["passed_by_epoch"] == [2]

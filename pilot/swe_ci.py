@@ -49,8 +49,8 @@ def _checkout_copy(repo: Path, sha: str, out: Path) -> None:
                    check=True, capture_output=True)
     if out.exists():
         shutil.rmtree(out)
-    shutil.copytree(repo, out, ignore=shutil.ignore_patterns(".git", ".github", ".gitignore",
-                                                             ".gitattributes", ".gitmodules"))
+    shutil.copytree(repo, out, ignore=shutil.ignore_patterns(".git", ".github", ".gitattributes",
+                                                             ".gitmodules"))
 
 
 def prepare_sources(task_dir: Path, meta: dict, out_dir: Path) -> tuple[Path, Path]:

@@ -94,15 +94,20 @@ class LocalSandbox(Sandbox):
 
 
 class DockerSandbox(Sandbox):
-    """One long-lived container per run, with the run directory mounted at the same path."""
+    """One long-lived container per run, with the run directory mounted at the same path.
 
-    def __init__(self, image: str, mount_dir: Path):
+    The container has no network: agents must not be able to fetch the project's
+    upstream code (which contains the answer). Only the workspace is mounted; the
+    target commit and the dataset stay outside the container.
+    """
+
+    def __init__(self, image: str, mount_dir: Path, network: str = "none"):
         self.image = image
         self.mount_dir = mount_dir.resolve()
         self.name = f"pilot-{uuid.uuid4().hex[:10]}"
         uid, gid = os.getuid(), os.getgid()
         subprocess.run([
-            "docker", "run", "-d", "--init", "--rm", "--name", self.name,
+            "docker", "run", "-d", "--init", "--rm", "--name", self.name, "--network", network,
             "--user", f"{uid}:{gid}", "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1",
             "-v", f"{self.mount_dir}:{self.mount_dir}",
             "--entrypoint", "tail", image, "-f", "/dev/null",
