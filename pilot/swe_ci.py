@@ -75,20 +75,23 @@ def prepare_sources(task_dir: Path, meta: dict, out_dir: Path) -> tuple[Path, Pa
     return start, target
 
 
-def select_tasks(rows: list[dict], n: int = 3, lo: int = 10, hi: int = 80) -> list[str]:
-    """Pick n tasks with a moderate test gap from distinct repositories, nearest the median gap."""
+def select_tasks(rows: list[dict], n: int = 3, quantile: float = 0.8, max_gap: int = 400) -> list[str]:
+    """Pick n tasks from distinct repositories whose test gap is nearest the given quantile.
+
+    Easy tasks get solved in one or two epochs, which leaves no room for oscillation
+    (first DeepSeek runs: median gap ~25, all solved by epoch 2). The pilot therefore
+    targets the upper part of the gap distribution, capped to keep test runs tractable.
+    """
     def repo_of(r):
         for k in ("repo", "repo_name", "repository"):
             if r.get(k):
                 return r[k]
         return r["task_id"].rsplit("-", 1)[0]
 
-    pool = [r for r in rows if r.get("test_gap", "").isdigit() and lo <= int(r["test_gap"]) <= hi]
-    if len(pool) < n:
-        pool = [r for r in rows if r.get("test_gap", "").isdigit()]
+    pool = [r for r in rows if r.get("test_gap", "").isdigit() and 0 < int(r["test_gap"]) <= max_gap]
     gaps = sorted(int(r["test_gap"]) for r in pool)
-    median = gaps[len(gaps) // 2]
-    pool.sort(key=lambda r: (abs(int(r["test_gap"]) - median), r["task_id"]))
+    target = gaps[min(len(gaps) - 1, int(quantile * len(gaps)))]
+    pool.sort(key=lambda r: (abs(int(r["test_gap"]) - target), r["task_id"]))
     chosen, seen = [], set()
     for r in pool:
         if repo_of(r) in seen:
@@ -100,15 +103,24 @@ def select_tasks(rows: list[dict], n: int = 3, lo: int = 10, hi: int = 80) -> li
     return chosen
 
 
+def gap_summary(rows: list[dict]) -> str:
+    gaps = sorted(int(r["test_gap"]) for r in rows if r.get("test_gap", "").isdigit())
+    q = lambda f: gaps[min(len(gaps) - 1, int(f * len(gaps)))]
+    return f"test_gap over {len(gaps)} tasks: min {gaps[0]}, p25 {q(.25)}, median {q(.5)}, p75 {q(.75)}, p80 {q(.8)}, p90 {q(.9)}, max {gaps[-1]}"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Select pilot tasks from SWE-CI metadata")
     ap.add_argument("--out", default="data")
     ap.add_argument("--n", type=int, default=3)
+    ap.add_argument("--gap-quantile", type=float, default=0.8)
     ap.add_argument("--task-ids", default="", help="comma-separated override")
     args = ap.parse_args()
     rows = download_metadata(Path(args.out))
     print(f"metadata columns: {list(rows[0].keys())}; {len(rows)} tasks", flush=True)
-    ids = [t.strip() for t in args.task_ids.split(",") if t.strip()] or select_tasks(rows, args.n)
+    print(gap_summary(rows), flush=True)
+    ids = ([t.strip() for t in args.task_ids.split(",") if t.strip()]
+           or select_tasks(rows, args.n, quantile=args.gap_quantile))
     known = {r["task_id"] for r in rows}
     missing = [t for t in ids if t not in known]
     if missing:

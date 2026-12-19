@@ -84,3 +84,13 @@ def test_budget_turns_are_shared():
         assert not b.exhausted
         b.charge(0.01)
     assert b.exhausted
+
+
+def test_select_tasks_targets_upper_gaps_and_distinct_repos():
+    from pilot.swe_ci import select_tasks
+    rows = [{"task_id": f"t{i}", "repo_name": f"r{i % 7}", "test_gap": str(g)}
+            for i, g in enumerate([5, 10, 20, 25, 30, 40, 60, 90, 120, 150, 900])]
+    picked = select_tasks(rows, n=3, quantile=0.8, max_gap=400)
+    gaps = {r["task_id"]: int(r["test_gap"]) for r in rows}
+    assert len(picked) == 3 and all(gaps[t] >= 60 for t in picked)
+    assert "t10" not in picked  # above max_gap
