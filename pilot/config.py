@@ -39,6 +39,9 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-sonnet-5-5": (2.0, 10.0, 0.10, 2.5),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
     "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
+    # Fallbacks only: on OpenRouter the cost it reports per call is used instead.
+    "deepseek-v4.1-flash": (0.05, 0.48, 0.03, 0.05),
+    "deepseek-v4.1-flash-1214": (0.034, 0.75, 0.03, 0.034),
 }
 
 

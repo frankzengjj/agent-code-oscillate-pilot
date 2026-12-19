@@ -60,3 +60,15 @@ def test_openrouter_request_shape(tmp_path: Path, monkeypatch):
     assert SEEN["body"]["model"] == "anthropic/claude-opus-5.5"
     assert SEEN["body"]["output_config"] == {"effort": "high"}
     assert stop == "end_turn" and cost == 0.0123 and budget.spent_usd == 0.0123
+
+
+def test_non_claude_models_skip_claude_only_params(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    llm = LLM("deepseek/deepseek-v4.1-flash", "high", tmp_path / "c.jsonl", provider="openrouter")
+    p = llm.request_params("s", [], [])
+    assert p["model"] == "deepseek/deepseek-v4.1-flash"
+    assert "cache_control" not in p and p["output_config"] == {"effort": "high"}
+    llm2 = LLM("deepseek/deepseek-v4.1-flash", "none", tmp_path / "c.jsonl", provider="openrouter")
+    assert "output_config" not in llm2.request_params("s", [], [])
+    claude = LLM("claude-haiku-5-5", "high", tmp_path / "c.jsonl", provider="openrouter")
+    assert claude.request_params("s", [], [])["cache_control"] == {"type": "ephemeral"}

@@ -95,18 +95,24 @@ class LLM:
         self._lock = threading.Lock()
         self.client = client if client is not None else make_client(provider)
 
+    @property
+    def is_claude(self) -> bool:
+        return self.provider == "anthropic" or self.model.startswith("anthropic/")
+
+    def request_params(self, system: str, tools: list[dict], messages: list[dict]) -> dict:
+        params: dict[str, Any] = dict(model=self.model, max_tokens=16000, system=system,
+                                      tools=tools, messages=messages)
+        if self.is_claude:
+            # Claude needs explicit cache breakpoints; other models on OpenRouter cache automatically.
+            params["cache_control"] = {"type": "ephemeral"}
+        if self.effort and self.effort != "none":
+            params["output_config"] = {"effort": self.effort}
+        return params
+
     def call(self, *, system: str, tools: list[dict], messages: list[dict], agent_id: str,
              epoch: int, budget: Budget) -> tuple[list[Any], str, dict, float]:
         t0 = time.time()
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=16000,
-            system=system,
-            tools=tools,
-            messages=messages,
-            cache_control={"type": "ephemeral"},
-            output_config={"effort": self.effort},
-        )
+        resp = self.client.messages.create(**self.request_params(system, tools, messages))
         usage = block_to_dict(resp.usage) if resp.usage is not None else {}
         usage = {k: v for k, v in usage.items() if isinstance(v, (int, float))}
         cost = usage_cost(self.model, usage)

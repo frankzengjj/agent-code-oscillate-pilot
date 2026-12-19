@@ -56,6 +56,10 @@ This detector is deliberately simple. The main study should validate it on hand-
    Anthropic SDK; OpenRouter is reached at its Anthropic-compatible Messages endpoint
    (`https://openrouter.ai/api/v1/messages`) and the model id is mapped to `anthropic/claude-opus-5.5`.
    With OpenRouter, the cost it reports for each call is what counts against the epoch budget.
+   Non-Claude models work too: pass the full OpenRouter id, e.g. `deepseek/deepseek-v4.1-flash`.
+   Claude-only settings (cache breakpoints) are then left out; set `effort` to `none` if the model rejects it.
+   The workflow's first step is a preflight that checks the model id and does one tool-call round trip,
+   so a model that can't use tools fails in a minute instead of after the matrix starts.
 2. Actions → **pilot** → Run workflow. Defaults: auto-pick 3 tasks, `["C0","C3"]`, seeds `[1,2]`,
    `claude-opus-5-5` at `high` effort, 6 epochs, $1.00 per epoch, 4 jobs at a time.
 3. Each cell is one job (6-hour GitHub limit; the harness stops starting epochs after 320 minutes). The
