@@ -141,6 +141,13 @@ def anc(p0: int, p_star: int, series: list[int]) -> float | None:
     return sum(vals) / len(vals)
 
 
+def anc_staged(epochs: list[dict]) -> float | None:
+    """ANC for chained runs: each epoch is normalized against the p0 / p* of its own stage."""
+    vals = [anc(ep["stage_p0"], ep["stage_p_star"], [ep["n_passed_after"]]) for ep in epochs
+            if ep.get("n_passed_after") is not None and ep.get("stage_p_star") is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
 def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
     logs = run_dir / "logs"
     edits = read_jsonl(logs / "edits.jsonl")
@@ -184,7 +191,11 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
         "p_star": meta.get("p_star"),
         "passed_by_epoch": test_series,
         "final_gap": epochs[-1].get("gap_after") if epochs else None,
-        "anc": anc(meta["p0"], meta["p_star"], test_series) if meta.get("p_star") is not None else None,
+        "anc": (anc_staged(epochs) if len(meta.get("stages", [])) > 1 else
+                anc(meta["p0"], meta["p_star"], test_series) if meta.get("p_star") is not None else None),
+        "stages": len(meta.get("stages", [])) or 1,
+        "stages_solved": sum(1 for st in meta.get("stages", []) if st.get("solved")),
+        "stage_by_epoch": [ep.get("stage", 1) for ep in epochs],
         "cost_usd": round(sum(c.get("cost_usd", 0) for c in calls), 3),
         "llm_calls": len(calls),
         "tokens": dict(usage),

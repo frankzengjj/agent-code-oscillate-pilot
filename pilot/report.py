@@ -32,14 +32,15 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
 
     lines += ["| task | cond | seed | status | epochs | agents | max depth | epochs at depth 2 | "
               "edits | undo events | cross-agent undos | of which same epoch | churn lines | "
-              "merge conflicts | passed by epoch | ANC | cost $ |",
-              "|" + "---|" * 17]
+              "merge conflicts | stages solved | passed by epoch | ANC | cost $ |",
+              "|" + "---|" * 18]
     for m in sorted(runs, key=lambda r: (r["task_id"] or "", r["condition"] or "", r["seed"] or 0)):
         lines.append("| " + " | ".join(str(v) for v in [
             m["task_id"], m["condition"], m["seed"], m["status"], m["epochs_run"], m["agents_total"],
             m["max_depth_reached"], m["epochs_reaching_depth2"], m["edits"], m["undo_events"],
             m["cross_agent_undo_events"], m["cross_agent_undo_within_epoch"], m["same_line_churn"],
-            m["merge_conflicts"], ",".join(map(str, m["passed_by_epoch"])) or "–",
+            m["merge_conflicts"], f"{m.get('stages_solved', '–')}/{m.get('stages', 1)}",
+            ",".join(map(str, m["passed_by_epoch"])) or "–",
             fmt(m["anc"]), fmt(m["cost_usd"])]) + " |")
 
     lines += ["", "## Check 1: do agents really nest to depth 2?", ""]

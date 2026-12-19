@@ -112,6 +112,24 @@ class Workspace:
                 self.log_event(type="harness_generated_files", files=untracked[:200])
             return untracked
 
+    def replace_tests(self, tests_src: Path, label: str) -> int:
+        """Swap in a new tests/ directory (next stage of a chained run).
+
+        Committed as the harness, not logged as an agent edit. Returns the number of
+        files that changed.
+        """
+        with self._lock:
+            dst = self.main / "tests"
+            subprocess.run(["rm", "-rf", str(dst)], check=True)
+            subprocess.run(["cp", "-a", str(tests_src), str(dst)], check=True)
+            _git(self.main, "add", "-A", "--", "tests")
+            changed = _git(self.main, "diff", "--cached", "--name-only", "HEAD").stdout.split()
+            if changed:
+                _git(self.main, "commit", "-q", "--no-verify", "-m", f"harness: tests for {label}",
+                     env=_author_env("harness"))
+            self.log_event(type="tests_replaced", label=label, files_changed=len(changed))
+            return len(changed)
+
     def log_event(self, **record) -> None:
         with self._lock:
             with self.events_path.open("a") as f:

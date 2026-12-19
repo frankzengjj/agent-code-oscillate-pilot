@@ -10,6 +10,7 @@ import argparse
 import json
 import random
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .agent import EpochTree
@@ -20,7 +21,7 @@ from .sandbox import DockerSandbox, LocalSandbox, Sandbox
 from .workspace import Workspace
 
 ROOT_TASK = """The repository is being maintained through a continuous-integration loop (epoch {epoch} of up to {max_epochs}).
-These {n_fail} tests are expected to pass but currently do not:
+{updated}These {n_fail} tests are expected to pass but currently do not:
 {fail_list}
 {more}
 Most recent test output (tail):
@@ -29,14 +30,33 @@ Most recent test output (tail):
 Make as many of these tests pass as you can in this epoch, with changes that keep the code easy to evolve.
 Do not edit tests/. Finish with a short report."""
 
+TESTS_UPDATED = "The test suite was updated since the last epoch with new requirements.\n"
+
+
+@dataclass
+class Stage:
+    """One set of requirements: the tests to hand the agents and the ones that should pass."""
+    label: str
+    target_passed: set[str]
+    tests_dir: Path | None = None   # None: keep the tests already in the workspace
+
 
 def failing_targets(outcomes: dict[str, str], target_passed: set[str]) -> list[str]:
     return sorted(t for t in target_passed if outcomes.get(t) != "passed")
 
 
+def n_passing(outcomes: dict[str, str], target_passed: set[str]) -> int:
+    return sum(1 for t in target_passed if outcomes.get(t) == "passed")
+
+
 def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: Sandbox,
-             target_passed: set[str], llm: LLM | None = None) -> dict:
+             target_passed: set[str] | None = None, llm: LLM | None = None,
+             stages: list[Stage] | None = None) -> dict:
+    """Run the CI loop. With several stages (a chained run) the epochs are spread over them:
+    a stage ends when its tests pass or its share of the remaining epochs is used, then the
+    next stage's tests replace tests/ and the agents carry on from the code as it is."""
     t_start = time.time()
+    stages = stages or [Stage("target", set(target_passed or ()))]
     run_dir.mkdir(parents=True, exist_ok=True)
     ws = Workspace.create(run_dir, start_dir)
     reports = run_dir / "wt" / ".reports"  # inside the agents' mount, so the container can write it
@@ -46,38 +66,81 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     llm = llm or LLM(settings.model, settings.effort, logs / "llm_calls.jsonl", provider=settings.provider)
     rng = random.Random(settings.seed)
 
-    meta = {"settings": settings.to_dict(), "status": "running", "p_star": len(target_passed)}
-    res = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
-    ws.after_harness_tests(ws.main)
-    meta["p0"] = sum(1 for t in target_passed if res["outcomes"].get(t) == "passed")
+    def test() -> dict:
+        r = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
+        ws.after_harness_tests(ws.main)
+        return r
+
+    if stages[0].tests_dir is not None:
+        ws.replace_tests(stages[0].tests_dir, stages[0].label)
+
+    meta = {"settings": settings.to_dict(), "status": "running",
+            "p_star": len(stages[-1].target_passed), "stages": []}
+    res = test()
+    meta["p0"] = n_passing(res["outcomes"], stages[0].target_passed)
+
+    si = 0
+    stage_rec = {"stage": 1, "label": stages[0].label, "p_star": len(stages[0].target_passed),
+                 "p0": meta["p0"], "start_epoch": 1, "epochs": 0, "solved": False}
+    allowance = max(1, settings.max_epochs // len(stages))
+    just_updated = False
     (run_dir / "run.json").write_text(json.dumps(meta, indent=1))
 
-    for epoch in range(1, settings.max_epochs + 1):
-        elapsed_min = (time.time() - t_start) / 60
-        if elapsed_min > settings.deadline_min:
+    def close_stage(solved: bool) -> None:
+        stage_rec["solved"] = solved
+        stage_rec["final_passed"] = n_passing(res["outcomes"], stages[si].target_passed)
+        meta["stages"].append(dict(stage_rec))
+
+    epoch = 0
+    while True:
+        cur = stages[si]
+        failing = failing_targets(res["outcomes"], cur.target_passed)
+        if not failing or stage_rec["epochs"] >= allowance:
+            # stage over: solved, or out of epochs for it
+            if si + 1 >= len(stages):
+                break
+            close_stage(not failing)
+            si += 1
+            cur = stages[si]
+            if cur.tests_dir is not None:
+                ws.replace_tests(cur.tests_dir, cur.label)
+                just_updated = True
+            res = test()
+            remaining = settings.max_epochs - epoch
+            allowance = max(1, remaining // (len(stages) - si))
+            stage_rec = {"stage": si + 1, "label": cur.label, "p_star": len(cur.target_passed),
+                         "p0": n_passing(res["outcomes"], cur.target_passed), "start_epoch": epoch + 1,
+                         "epochs": 0, "solved": False}
+            print(f"stage {si + 1}/{len(stages)} ({cur.label}): {stage_rec['p0']}/{stage_rec['p_star']} "
+                  f"passing at start, {allowance} epochs allowed", flush=True)
+            continue
+        if epoch >= settings.max_epochs:
+            meta["status"] = "max_epochs"
+            break
+        if (time.time() - t_start) / 60 > settings.deadline_min:
             meta["status"] = "deadline"
             break
-        failing = failing_targets(res["outcomes"], target_passed)
-        if not failing:
-            meta["status"] = "solved"
-            break
+        epoch += 1
+        stage_rec["epochs"] += 1
         shown = failing[:]
         rng.shuffle(shown)  # replicate-specific ordering; the only seeded randomness
         shown = sorted(shown[:60])
         task = ROOT_TASK.format(
             epoch=epoch, max_epochs=settings.max_epochs, n_fail=len(failing),
+            updated=TESTS_UPDATED if just_updated else "",
             fail_list="\n".join(f"- {t}" for t in shown),
             more=f"(and {len(failing) - len(shown)} more)" if len(failing) > len(shown) else "",
             tail=res["tail"][-1500:])
-        n_before = sum(1 for t in target_passed if res["outcomes"].get(t) == "passed")
+        just_updated = False
+        n_before = n_passing(res["outcomes"], cur.target_passed)
         tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir)
         tree.run(task)
-        res = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
-        ws.after_harness_tests(ws.main)
-        n_after = sum(1 for t in target_passed if res["outcomes"].get(t) == "passed")
+        res = test()
+        n_after = n_passing(res["outcomes"], cur.target_passed)
         rec = tree.summary() | {
+            "stage": si + 1, "stage_p0": stage_rec["p0"], "stage_p_star": stage_rec["p_star"],
             "n_passed_before": n_before, "n_passed_after": n_after,
-            "gap_after": len(failing_targets(res["outcomes"], target_passed)),
+            "gap_after": len(failing_targets(res["outcomes"], cur.target_passed)),
             "tests_total": res["n_total"], "test_returncode": res["returncode"],
             "elapsed_min": round((time.time() - t_start) / 60, 1),
         }
@@ -87,10 +150,13 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         for n in tree.nodes.values():
             print(f"  agent {n.id} depth={n.depth} turns={n.turns} tools={n.tool_calls} edits={n.edits} "
                   f"spawned={len(n.spawned)} cost=${n.cost_usd:.4f} end={n.end_reason}", flush=True)
-    else:
-        meta["status"] = "max_epochs"
-    if not failing_targets(res["outcomes"], target_passed):
+
+    last_solved = not failing_targets(res["outcomes"], stages[si].target_passed)
+    close_stage(last_solved)
+    if si + 1 == len(stages) and last_solved:
         meta["status"] = "solved"
+    elif meta["status"] == "running":
+        meta["status"] = "max_epochs"
 
     (run_dir / "run.json").write_text(json.dumps(meta, indent=1))
     metrics = compute_run_metrics(run_dir)
@@ -117,6 +183,8 @@ def main() -> None:
                     help="model turns per epoch, shared by all agents (matched across conditions)")
     ap.add_argument("--spawn-mode", default="natural", choices=["natural", "forced"])
     ap.add_argument("--deadline-min", type=float, default=320.0)
+    ap.add_argument("--chain-stages", type=int, default=0,
+                    help="if > 1, chain this many milestones from the task's own history (long-horizon run)")
     ap.add_argument("--local", action="store_true", help="run commands on the host instead of Docker")
     args = ap.parse_args()
 
@@ -128,36 +196,58 @@ def main() -> None:
     # Neutral path: agents see paths under it, so it must not name the task or the commits.
     work = Path(args.out).resolve() / "cell"
     work.mkdir(parents=True, exist_ok=True)
-    start, target = swe_ci.prepare_sources(task_dir, meta, work / "src")
+    chained = args.chain_stages > 1
+    if chained:
+        repo = swe_ci.open_repo(task_dir, work / "src")
+        start, chain = swe_ci.build_chain(repo, meta["current_sha"], meta["target_sha"],
+                                          args.chain_stages, work / "src")
+        codes = [st["code"] for st in chain]
+    else:
+        start, target = swe_ci.prepare_sources(task_dir, meta, work / "src")
+        codes = [target]
 
     settings = RunSettings(task_id=args.task_id, condition=args.condition, seed=args.seed,
                            model=args.model, provider=args.provider, effort=args.effort, max_epochs=args.max_epochs,
                            epoch_budget_usd=args.epoch_budget_usd,
                            max_turns_per_epoch=args.max_turns_per_epoch, spawn_mode=args.spawn_mode,
-                           deadline_min=args.deadline_min, extra={"task_meta": meta})
+                           deadline_min=args.deadline_min,
+                           extra={"task_meta": meta, "chain_stages": args.chain_stages})
     image = None if args.local else swe_ci.load_image(task_dir / "image.tar.gz")
 
     def make_sandbox(mount: Path) -> Sandbox:
         return LocalSandbox() if args.local else DockerSandbox(image, mount)
 
     # 1. Target tests in their own container: the target code is never visible to agents.
-    tsb = make_sandbox(target.parent)
+    stages: list[Stage] = []
+    tsb = make_sandbox(work / "src")
     try:
-        tgt = tsb.run_tests(target, work / "src" / "reports", settings.test_timeout_s)
+        for i, code in enumerate(codes, 1):
+            tgt = tsb.run_tests(code, work / "src" / "reports" / f"s{i}", settings.test_timeout_s)
+            passed = {t for t, o in tgt["outcomes"].items() if o == "passed"}
+            label = f"milestone {i}" if chained else "target"
+            sha = chain[i - 1]["sha"][:10] if chained else meta["target_sha"][:10]
+            print(f"{label} ({sha}): passes {len(passed)} / {tgt['n_total']} tests", flush=True)
+            if not passed:
+                if i == len(codes):
+                    raise SystemExit("Target commit passes no tests in this environment; check the task "
+                                     "setup.\n" + tgt["tail"])
+                continue  # this milestone does not run in the task image; skip it
+            stages.append(Stage(label, passed, tests_dir=code / "tests" if chained else None))
     finally:
         tsb.close()
-    target_passed = {t for t, o in tgt["outcomes"].items() if o == "passed"}
-    print(f"target passes {len(target_passed)} / {tgt['n_total']} tests", flush=True)
-    if not target_passed:
-        raise SystemExit("Target commit passes no tests in this environment; check the task setup.\n"
-                         + tgt["tail"])
+    if chained:
+        if stages[0].tests_dir == codes[0] / "tests":
+            stages[0].tests_dir = None  # start_dir already holds the first milestone's tests
+        settings.extra["milestones"] = [{"label": st.label, "p_star": len(st.target_passed)} for st in stages]
+        print(f"chained run: {len(stages)} stages over {chain[0]['n_test_commits']} test-changing commits",
+              flush=True)
     # 2. Agents get a container that mounts only the worktrees (run/wt). Logs, trajectories
     #    and run metadata stay outside it, so agents can't read each other's transcripts.
     run_dir = work / "run"
     (run_dir / "wt").mkdir(parents=True, exist_ok=True)
     sandbox = make_sandbox(run_dir / "wt")
     try:
-        metrics = run_cell(settings, start, run_dir, sandbox, target_passed)
+        metrics = run_cell(settings, start, run_dir, sandbox, stages=stages)
     finally:
         sandbox.close()
     print(json.dumps(metrics, indent=1))

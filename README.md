@@ -36,6 +36,21 @@ agent in the tree, the same in both conditions, so differences are not just extr
 Every file change, whether made through `write_file`, `edit_file` or bash, is committed under the acting
 agent's name and logged to `edits.jsonl`. Changes to `tests/` are reverted.
 
+### Chained (long-horizon) runs
+
+Single SWE-CI tasks are often solved in one to four epochs, which leaves little time for code to
+oscillate. With `chain_stages` > 1 a run follows the task's own history instead: the first-parent
+commits between the base and the target that changed `tests/` are candidate milestones, and
+`chain_stages` of them, spread evenly and ending at the target, become stages. Stage 1 starts from the
+base code with the first milestone's tests. When a stage's tests pass, or it has used its share of the
+remaining epochs, the harness swaps in the next milestone's tests (committed as `harness`, not as an
+agent edit) and the agents carry on from the code as they left it. The prompt says the test suite was
+updated. Each stage's "should pass" set is what the milestone's own code passes in the task image;
+milestones that pass nothing there are skipped. SWE-CI has at most five tasks per repository with
+non-contiguous ranges, which is why stages come from commit history rather than from several tasks.
+In this mode the task picker downloads every `code.zip` and picks tasks from distinct repositories
+with the most test-changing commits.
+
 ## Metrics (`pilot/metrics.py`)
 
 - **Undo event**: an edit deletes a non-trivial line that an earlier in-run edit added, or re-adds a line an
