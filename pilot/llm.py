@@ -65,18 +65,29 @@ def usage_cost(model: str, usage: dict) -> float:
 
 @dataclass
 class Budget:
-    """Shared USD budget for one epoch, across every agent in the tree."""
+    """Shared budget for one epoch, across every agent in the tree: USD and model turns.
+
+    Both limits are shared, so a single agent (C0) can use the same compute as a
+    whole tree (C3); per-agent caps would hand trees more compute than single agents.
+    """
     limit_usd: float
+    limit_turns: int = 10**9
     spent_usd: float = 0.0
+    turns: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def charge(self, usd: float) -> None:
         with self._lock:
             self.spent_usd += usd
+            self.turns += 1
 
     @property
     def exhausted(self) -> bool:
-        return self.spent_usd >= self.limit_usd
+        return self.spent_usd >= self.limit_usd or self.turns >= self.limit_turns
+
+    @property
+    def nearly_exhausted(self) -> bool:
+        return self.spent_usd >= 0.9 * self.limit_usd or self.turns >= self.limit_turns - 10
 
     @property
     def remaining(self) -> float:

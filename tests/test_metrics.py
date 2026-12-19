@@ -75,3 +75,12 @@ new file mode 100644
 """
     assert parse_u0_diff(diff) == {"src/a.py": {"added": ["new line"], "removed": ["old line"]},
                                    "b.py": {"added": ["hello"], "removed": []}}
+
+
+def test_budget_turns_are_shared():
+    from pilot.llm import Budget
+    b = Budget(limit_usd=10.0, limit_turns=3)
+    for _ in range(3):
+        assert not b.exhausted
+        b.charge(0.01)
+    assert b.exhausted

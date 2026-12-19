@@ -113,6 +113,8 @@ def main() -> None:
     ap.add_argument("--effort", default="high")
     ap.add_argument("--max-epochs", type=int, default=6)
     ap.add_argument("--epoch-budget-usd", type=float, default=1.0)
+    ap.add_argument("--max-turns-per-epoch", type=int, default=150,
+                    help="model turns per epoch, shared by all agents (matched across conditions)")
     ap.add_argument("--spawn-mode", default="natural", choices=["natural", "forced"])
     ap.add_argument("--deadline-min", type=float, default=320.0)
     ap.add_argument("--local", action="store_true", help="run commands on the host instead of Docker")
@@ -130,7 +132,8 @@ def main() -> None:
 
     settings = RunSettings(task_id=args.task_id, condition=args.condition, seed=args.seed,
                            model=args.model, provider=args.provider, effort=args.effort, max_epochs=args.max_epochs,
-                           epoch_budget_usd=args.epoch_budget_usd, spawn_mode=args.spawn_mode,
+                           epoch_budget_usd=args.epoch_budget_usd,
+                           max_turns_per_epoch=args.max_turns_per_epoch, spawn_mode=args.spawn_mode,
                            deadline_min=args.deadline_min, extra={"task_meta": meta})
     image = None if args.local else swe_ci.load_image(task_dir / "image.tar.gz")
 

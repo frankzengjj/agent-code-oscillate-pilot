@@ -86,7 +86,6 @@ After they report back, check the merged result and fix what is left."""
 FORCED_NUDGE = ("[harness] Delegation is required in this run. Call spawn_agents now with 2 or more "
                 "subtasks; you cannot edit files or finish until you have delegated.")
 FORCED_AFTER_TURNS = 6   # forced mode: start reminding after this many turns without spawning
-TURN_WARNING = 5         # warn when this many turns are left
 
 
 @dataclass
@@ -117,7 +116,7 @@ class EpochTree:
         self.sandbox = sandbox
         self.llm = llm
         self.epoch = epoch
-        self.budget = Budget(settings.epoch_budget_usd)
+        self.budget = Budget(settings.epoch_budget_usd, settings.max_turns_per_epoch)
         self.traj_dir = traj_dir
         self.nodes: dict[str, AgentNode] = {}
         self._lock = threading.Lock()
@@ -138,6 +137,7 @@ class EpochTree:
             "max_depth_reached": max(n.depth for n in nodes),
             "effective_depth": max((n.depth for n in working), default=0),
             "cost_usd": round(self.budget.spent_usd, 4),
+            "turns": self.budget.turns,
             "budget_exhausted": self.budget.exhausted,
             "merges": len(self.merge_results),
             "merge_conflicts": sum(1 for m in self.merge_results if not m["ok"]),
@@ -170,6 +170,7 @@ class EpochTree:
         system, tools = self._system(node), self._tools(node)
         messages: list[dict] = [{"role": "user", "content": task}]
         nudges = 0
+        warned = False
         try:
             while True:
                 if node.turns >= self.s.max_turns_per_agent:
@@ -198,10 +199,10 @@ class EpochTree:
                     node.end_reason = stop
                     break
                 results: list[dict] = [self._exec_tool(node, tu) for tu in tool_uses]
-                left = self.s.max_turns_per_agent - node.turns
-                if left == TURN_WARNING:
-                    results.append({"type": "text", "text": f"[harness] {left} turns left. Make your changes "
-                                                            "now and finish with a short report."})
+                if self.budget.nearly_exhausted and not warned:
+                    warned = True
+                    results.append({"type": "text", "text": "[harness] This epoch's budget is almost used up. "
+                                                            "Make your changes now and finish with a short report."})
                 elif self._must_spawn(node) and node.turns >= FORCED_AFTER_TURNS:
                     results.append({"type": "text", "text": FORCED_NUDGE})
                 messages.append({"role": "user", "content": results})
