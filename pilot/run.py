@@ -42,7 +42,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     traj_dir = run_dir / "trajectories"
     traj_dir.mkdir(exist_ok=True)
     logs = run_dir / "logs"
-    llm = llm or LLM(settings.model, settings.effort, logs / "llm_calls.jsonl")
+    llm = llm or LLM(settings.model, settings.effort, logs / "llm_calls.jsonl", provider=settings.provider)
     rng = random.Random(settings.seed)
 
     meta = {"settings": settings.to_dict(), "status": "running", "p_star": len(target_passed)}
@@ -99,7 +99,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--data", default="data")
     ap.add_argument("--out", default="runs")
-    ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--model", default="claude-opus-5-5",
+                    help="Anthropic id; with --provider openrouter it is mapped to anthropic/<name> "
+                         "unless it already contains '/'")
+    ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openrouter"])
     ap.add_argument("--effort", default="high")
     ap.add_argument("--max-epochs", type=int, default=6)
     ap.add_argument("--epoch-budget-usd", type=float, default=1.0)
@@ -118,7 +121,7 @@ def main() -> None:
     start, target = swe_ci.prepare_sources(task_dir, meta, work / "src")
 
     settings = RunSettings(task_id=args.task_id, condition=args.condition, seed=args.seed,
-                           model=args.model, effort=args.effort, max_epochs=args.max_epochs,
+                           model=args.model, provider=args.provider, effort=args.effort, max_epochs=args.max_epochs,
                            epoch_budget_usd=args.epoch_budget_usd, spawn_mode=args.spawn_mode,
                            deadline_min=args.deadline_min, extra={"task_meta": meta})
     sandbox: Sandbox

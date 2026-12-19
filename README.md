@@ -51,7 +51,11 @@ This detector is deliberately simple. The main study should validate it on hand-
 
 ## Setup
 
-1. Add a repository secret named `ANTHROPIC_API_KEY` (Settings → Secrets and variables → Actions).
+1. Add a repository secret (Settings → Secrets and variables → Actions): `OPENROUTER_API_KEY` for the
+   default `openrouter` provider, or `ANTHROPIC_API_KEY` with `provider=anthropic`. Both go through the
+   Anthropic SDK; OpenRouter is reached at its Anthropic-compatible Messages endpoint
+   (`https://openrouter.ai/api/v1/messages`) and the model id is mapped to `anthropic/claude-opus-5.5`.
+   With OpenRouter, the cost it reports for each call is what counts against the epoch budget.
 2. Actions → **pilot** → Run workflow. Defaults: auto-pick 3 tasks, `["C0","C3"]`, seeds `[1,2]`,
    `claude-opus-5-5` at `high` effort, 6 epochs, $1.00 per epoch, 4 jobs at a time.
 3. Each cell is one job (6-hour GitHub limit; the harness stops starting epochs after 320 minutes). The

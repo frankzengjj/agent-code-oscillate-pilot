@@ -48,6 +48,7 @@ class RunSettings:
     condition: str
     seed: int
     model: str = "claude-opus-5-5"
+    provider: str = "anthropic"        # anthropic | openrouter (same Messages API, different endpoint)
     effort: str = "high"
     max_epochs: int = 6
     epoch_budget_usd: float = 1.00     # matched across conditions, shared by all agents in an epoch

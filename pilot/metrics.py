@@ -158,7 +158,8 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
     usage = Counter()
     for c in calls:
         for k, v in c.get("usage", {}).items():
-            usage[k] += v
+            if k != "cost":
+                usage[k] += v
     test_series = [ep["n_passed_after"] for ep in epochs if ep.get("n_passed_after") is not None]
 
     return {

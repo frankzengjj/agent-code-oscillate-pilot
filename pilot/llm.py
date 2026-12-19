@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -20,8 +22,39 @@ def block_to_dict(block: Any) -> dict:
     return dict(block.__dict__)
 
 
+OPENROUTER_BASE_URL = "https://openrouter.ai/api"  # the SDK appends /v1/messages
+
+
+def openrouter_model_id(model: str) -> str:
+    """claude-opus-5-5 -> anthropic/claude-opus-5.5. Ids that already contain '/' pass through."""
+    if "/" in model:
+        return model
+    return "anthropic/" + re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", model)
+
+
+def price_key(model: str) -> str:
+    """anthropic/claude-opus-5.5 -> claude-opus-5-5, for the local price table."""
+    name = model.split("/")[-1]
+    return re.sub(r"-(\d+)\.(\d+)$", r"-\1-\2", name)
+
+
+def make_client(provider: str, max_retries: int = 6):
+    import anthropic
+    if provider == "anthropic":
+        return anthropic.Anthropic(max_retries=max_retries)
+    if provider == "openrouter":
+        key = os.environ.get("OPENROUTER_API_KEY")
+        if not key:
+            raise SystemExit("OPENROUTER_API_KEY is not set")
+        base = os.environ.get("OPENROUTER_BASE_URL", OPENROUTER_BASE_URL)
+        return anthropic.Anthropic(api_key=None, auth_token=key, base_url=base, max_retries=max_retries)
+    raise ValueError(f"unknown provider {provider}")
+
+
 def usage_cost(model: str, usage: dict) -> float:
-    p_in, p_out, p_cr, p_cw = PRICES.get(model, PRICES["claude-opus-5-5"])
+    if isinstance(usage.get("cost"), (int, float)):  # OpenRouter reports the billed cost itself
+        return float(usage["cost"])
+    p_in, p_out, p_cr, p_cw = PRICES.get(price_key(model), PRICES["claude-opus-5-5"])
     return (
         usage.get("input_tokens", 0) * p_in
         + usage.get("output_tokens", 0) * p_out
@@ -53,15 +86,14 @@ class Budget:
 class LLM:
     """Thin wrapper over the Anthropic Messages API that logs every call."""
 
-    def __init__(self, model: str, effort: str, log_path: Path, client: Any = None):
-        self.model = model
+    def __init__(self, model: str, effort: str, log_path: Path, client: Any = None,
+                 provider: str = "anthropic"):
+        self.provider = provider
+        self.model = openrouter_model_id(model) if provider == "openrouter" else model
         self.effort = effort
         self.log_path = log_path
         self._lock = threading.Lock()
-        if client is None:
-            import anthropic
-            client = anthropic.Anthropic(max_retries=6)
-        self.client = client
+        self.client = client if client is not None else make_client(provider)
 
     def call(self, *, system: str, tools: list[dict], messages: list[dict], agent_id: str,
              epoch: int, budget: Budget) -> tuple[list[Any], str, dict, float]:
