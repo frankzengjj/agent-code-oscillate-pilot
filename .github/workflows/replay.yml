@@ -1,0 +1,110 @@
+name: replay
+# Tests-only replay of a saved pilot run: for every cross-agent overwrite, runs the tests
+# before the edit, right after it, and on the agent's finished code for that round, and
+# labels the overwrite breaking / needed / unneeded. No model calls and no API keys.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Pilot run id whose saved results (results branch, runs/<id>/all-runs) to replay"
+        required: true
+      reps:
+        description: "Test runs per code state (tests whose result differs between runs are dropped as flaky)"
+        default: "2"
+      max_parallel:
+        description: "Jobs running at once"
+        default: "6"
+permissions:
+  contents: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      cells: ${{ steps.list.outputs.cells }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: results
+      - id: list
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          cells=$(find "runs/$RUN_ID/all-runs" -mindepth 2 -maxdepth 2 -type d -name '*__*' | sort |
+                  python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          if [ "$cells" = "[]" ]; then echo "::error::No saved cells under runs/$RUN_ID/all-runs"; exit 1; fi
+          echo "cells=$cells" >> "$GITHUB_OUTPUT"
+          echo "$cells"
+
+  replay:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        cell: ${{ fromJSON(needs.select.outputs.cells) }}
+    name: replay ${{ matrix.cell }}
+    env:
+      CELL: ${{ matrix.cell }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Free disk space for the task image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+      - run: pip install -r requirements.txt
+      - name: Fetch the saved cell
+        run: |
+          git fetch -q --depth 1 origin results
+          mkdir -p saved && git archive FETCH_HEAD "$CELL" | tar -x -C saved
+      - name: Replay tests
+        run: |
+          name=$(basename "$CELL")
+          task=${name%__*}; task=${task%__*}
+          echo "NAME=$name" >> "$GITHUB_ENV"
+          mkdir -p out
+          python -m pilot.replay "saved/$CELL" --task-id "$task" --reps "${{ inputs.reps }}" \
+            --work /tmp/replay --out "out/$name.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: replay-${{ env.NAME }}
+          path: out/
+          retention-days: 90
+
+  report:
+    needs: replay
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write   # to save results on the "results" branch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: replay
+          pattern: replay-*
+          merge-multiple: true
+      - run: |
+          python -m pilot.replay_report replay --out replay_report.md
+          cat replay_report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Save results to the results branch
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p /tmp/res && cp -r replay replay_report.md /tmp/res/
+          git fetch -q origin results:results && git checkout -q results
+          mkdir -p "runs/$RUN_ID/replay" && cp -r /tmp/res/* "runs/$RUN_ID/replay/"
+          git add runs && git commit -qm "Test replay of pilot run $RUN_ID" && git push -q origin results

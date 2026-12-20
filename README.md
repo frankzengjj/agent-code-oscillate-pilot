@@ -77,12 +77,29 @@ where 20% or more of its tests are still unrunnable at the end counts as broken.
   earlier edit removed. One event per (edit, earlier edit) pair. It is **cross-agent** when the two edits
   came from different agent instances. Events are split by relation: `sibling`, `lineage` (ancestor or
   descendant), `cousin`, `cross_epoch` and `self`.
-- **Same-line churn**: lines touched 2+ times within 3 epochs.
+- **Strict counting** (default): lines are compared by their tokens, so reindents, spacing, quote style and
+  trailing commas don't count. Moves and reorders (removed and added again in one edit, in any file, or by
+  the same agent within one epoch), rewraps of up to 4 lines and extensions that keep every token of a line
+  (`f(a)` to `f(a, retries=3)`) are not undos. Pure additions never are, including new lines inside an old
+  block. `detect_undos(edits, strict=False)` gives the first pilot detector for comparison.
+- **Overwrite** = a delete event, **revert** = a re-add event, both cross-agent.
+- **Same-line churn**: lines touched 2+ times within 3 epochs (moves and reformatting excluded).
 - **Depth**: maximum depth reached, and effective depth (deepest level whose agents edited code or delegated).
 - **ANC**: SWE-CI's average normalized change in passing target tests.
 - **Cost**: tokens and USD from every API call.
 
 This detector is deliberately simple. The main study should validate it on hand-labelled events.
+
+### Test replay (`pilot/replay.py`, workflow `replay`)
+
+Splits each cross-agent overwrite of a saved run by what it did to the tests, with no model calls. From the
+run's `history.bundle` it takes B (code just before the overwriting edit), E (right after it) and A (the
+overwriting agent's last commit that round, i.e. what it handed back). Each state's tests run twice; tests
+whose result differs are dropped as flaky. With broke = passing at B and not at A, and fixed = passing at A
+and not at B: **breaking** if anything broke, **needed** if nothing broke and something was fixed,
+**unneeded** if no test changed, **unknown** if a state could not be tested. The same split with E instead
+of A is the edit-level check. Start it from Actions > replay with the pilot run's id; results go to the
+`results` branch under `runs/<id>/replay`.
 
 ## Setup
 
