@@ -2,9 +2,16 @@ from pilot.metrics import anc, churn, detect_undos, norm
 from pilot.workspace import parse_u0_diff
 
 
-def edit(seq, agent, epoch, added=(), removed=(), file="src/app.py"):
-    return {"seq": seq, "agent": agent, "epoch": epoch, "file": file,
+def edit(seq, agent, epoch, added=(), removed=(), file="src/app.py", commit=None):
+    return {"seq": seq, "agent": agent, "epoch": epoch, "file": file, "commit": commit,
             "added": list(added), "removed": list(removed)}
+
+
+BLOCK = ["def load(path):", "    data = read_file(path)", "    return parse(data)"]
+
+
+def kinds(edits, strict=True):
+    return [(e.kind, e.by_agent, e.of_agent, e.n_lines) for e in detect_undos(edits, strict=strict)]
 
 
 def test_norm_skips_trivial_lines():
@@ -94,3 +101,82 @@ def test_select_tasks_targets_upper_gaps_and_distinct_repos():
     gaps = {r["task_id"]: int(r["test_gap"]) for r in rows}
     assert len(picked) == 3 and all(gaps[t] >= 60 for t in picked)
     assert "t10" not in picked  # above max_gap
+
+
+# --- strict detector: what does not count -------------------------------------------------
+
+def test_insert_above_and_inside_old_code_is_not_an_undo():
+    edits = [edit(1, "a", 1, added=BLOCK),
+             edit(2, "b", 1, added=["def helper():", "    return 42", "    validate(path)"])]
+    assert kinds(edits) == [] and kinds(edits, strict=False) == []
+
+
+def test_move_within_a_file_is_not_an_undo():
+    edits = [edit(1, "a", 1, added=BLOCK), edit(2, "b", 1, added=BLOCK, removed=BLOCK)]
+    assert kinds(edits) == []
+    assert ("delete", "b", "a", 3) in kinds(edits, strict=False)
+
+
+def test_cross_file_move_keeps_the_author():
+    edits = [edit(1, "a", 1, added=BLOCK, file="a.py"),
+             edit(2, "b", 1, removed=BLOCK, file="a.py", commit="c2"),
+             edit(3, "b", 1, added=BLOCK, file="util.py", commit="c2"),
+             edit(4, "c", 1, removed=BLOCK, file="util.py")]
+    # the move is free; deleting the moved code later is an undo of a's code
+    assert kinds(edits) == [("delete", "c", "a", 3)]
+
+
+def test_two_step_move_by_one_agent_in_one_epoch():
+    edits = [edit(1, "a", 1, added=BLOCK),
+             edit(2, "b", 1, removed=BLOCK),
+             edit(3, "b", 1, added=BLOCK)]
+    assert kinds(edits) == []
+    # across epochs the same pair is a real delete of a's code and a self re-add
+    late = [edit(1, "a", 1, added=BLOCK), edit(2, "b", 1, removed=BLOCK), edit(3, "b", 2, added=BLOCK)]
+    assert kinds(late) == [("delete", "b", "a", 3), ("readd", "b", "b", 3)]
+
+
+def test_reindent_spacing_quotes_and_trailing_comma_are_not_undos():
+    edits = [edit(1, "a", 1, added=["x = call(a,b)", "    name = 'tok'", "    retries=3,"]),
+             edit(2, "b", 1, removed=["x = call(a,b)", "    name = 'tok'", "    retries=3,"],
+                  added=["        x = call( a, b )", 'name = "tok"', "retries = 3"])]
+    assert kinds(edits) == []
+    assert kinds(edits, strict=False) != []
+
+
+def test_rewrap_is_not_an_undo():
+    edits = [edit(1, "a", 1, added=["result = compute(alpha, beta, gamma)"]),
+             edit(2, "b", 1, removed=["result = compute(alpha, beta, gamma)"],
+                  added=["result = compute(", "    alpha, beta, gamma)"])]
+    assert kinds(edits) == []
+
+
+def test_extending_a_line_is_not_an_undo_but_shrinking_it_back_is():
+    edits = [edit(1, "a", 1, added=["resp = fetch(url)"]),
+             edit(2, "b", 1, removed=["resp = fetch(url)"], added=["resp = fetch(url, retries=3)"])]
+    assert kinds(edits) == []
+    edits.append(edit(3, "a", 1, removed=["resp = fetch(url, retries=3)"], added=["resp = fetch(url)"]))
+    assert kinds(edits) == [("delete", "a", "b", 1)]
+
+
+# --- strict detector: what still counts ---------------------------------------------------
+
+def test_changed_value_is_an_undo():
+    edits = [edit(1, "a", 1, added=["timeout = 30"]),
+             edit(2, "b", 1, removed=["timeout = 30"], added=["timeout = 60"])]
+    assert kinds(edits) == [("delete", "b", "a", 1)]
+
+
+def test_strict_keeps_pilot_cases():
+    edits = [edit(1, "e1:r.1", 1, added=["class Validator:", "    def check(self, req):"]),
+             edit(2, "e1:r.2", 1, removed=["class Validator:", "    def check(self, req):"])]
+    assert kinds(edits) == [("delete", "e1:r.2", "e1:r.1", 2)]
+    edits = [edit(1, "e1:r", 1, removed=["timeout = compute_timeout(cfg)"]),
+             edit(2, "e2:r", 2, added=["timeout = compute_timeout(cfg)"])]
+    assert kinds(edits) == [("readd", "e2:r", "e1:r", 1)]
+
+
+def test_strict_churn_ignores_moves():
+    edits = [edit(1, "a", 1, added=BLOCK), edit(2, "b", 1, added=BLOCK, removed=BLOCK)]
+    assert churn(edits) == 0
+    assert churn(edits, strict=False) == 3

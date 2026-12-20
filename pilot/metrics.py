@@ -3,13 +3,26 @@
 Undo events (line level, content based, processed in edit order):
   * delete-undo: an edit removes a line that an earlier in-run edit added.
   * readd-undo:  an edit adds back a line that an earlier in-run edit removed.
-Lines are compared after stripping whitespace; trivial lines (blank, brackets,
-`pass`, `else:` and the like) are ignored. One event = one (edit, earlier edit)
-pair, with the number of lines involved. An event is cross-agent when the two
-edits were made by different agent instances.
+Trivial lines (blank, comments, brackets, `pass`, `else:` and the like) are ignored.
+One event = one (edit, earlier edit) pair, with the number of lines involved. An
+event is cross-agent when the two edits were made by different agent instances.
 
-This is a deliberately simple first detector for the pilot. The main study
-should validate it against hand-labelled events (see the proposal).
+Strict mode (the default) counts only changes to what the code says. These are
+not undos:
+  * moves and reorders: a line removed and added again in the same edit, in the
+    same file or another one (its original author keeps it), or removed by one
+    agent and put back by the same agent in the same epoch (a move done in two steps);
+  * reindents, spacing, quote style and trailing-comma changes: lines are compared
+    by their tokens, without whitespace;
+  * rewrapping: up to 4 lines replaced by up to 4 lines with the same tokens;
+  * extending a line: a line replaced by one that keeps all its tokens and adds
+    some (`f(a)` -> `f(a, retries=3)`). Shrinking it back removes the other agent's
+    tokens, so that does count.
+  * adding new lines or functions anywhere, including inside an existing block.
+strict=False is the first pilot detector (whitespace-stripped line text, every
+removed line counted), kept to compare old and new counts.
+
+The main study should still validate the detector against hand-labelled events.
 """
 
 from __future__ import annotations
@@ -73,7 +86,189 @@ class UndoEvent:
         return "cousin"
 
 
-def detect_undos(edits: list[dict]) -> list[UndoEvent]:
+_TOKEN = re.compile(r"[A-Za-z_]\w*|\d[\w.]*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\S")
+REWRAP_MAX = 4
+
+
+def tokens(line: str) -> list[str] | None:
+    """Tokens of a nontrivial line, with quote style and a trailing comma normalized away."""
+    s = norm(line)
+    if s is None:
+        return None
+    toks = [('"' + t[1:-1] + '"') if t[:1] == "'" and len(t) > 1 else t for t in _TOKEN.findall(s)]
+    if toks and toks[-1] == ",":
+        toks = toks[:-1]
+    return toks or None
+
+
+def _events(grouped: Counter, meta: dict) -> list[UndoEvent]:
+    events = []
+    for gk, n in grouped.items():
+        if n <= 0:
+            continue
+        by, of = meta[gk]["by"], meta[gk]["of"]
+        events.append(UndoEvent(kind=gk[0], file=gk[1], by_agent=by["agent"], by_seq=by["seq"],
+                                by_epoch=by["epoch"], of_agent=of["agent"], of_seq=of["seq"],
+                                of_epoch=of["epoch"], n_lines=n))
+    return sorted(events, key=lambda ev: ev.by_seq)
+
+
+@dataclass
+class _Line:
+    edit: dict
+    file: str
+    key: str
+    toks: list[str]
+    done: bool = False
+
+
+@dataclass
+class _Removal:
+    edit: dict
+    owner: dict | None          # in-run edit that had added the line, if any
+    event: tuple | None         # the delete event this removal produced, if any
+    used: bool = False
+
+
+def _commit_groups(edits: list[dict]) -> list[list[dict]]:
+    """Edit records of one capture (one commit) form one edit; older logs without a commit
+    field fall back to one record per edit."""
+    groups: list[list[dict]] = []
+    last = object()
+    for e in sorted(edits, key=lambda r: r["seq"]):
+        c = e.get("commit") or ("seq", e["seq"])
+        if groups and c == last:
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+        last = c
+    return groups
+
+
+def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, str, int]]]:
+    """Returns the undo events and the lines each edit really changed (for churn)."""
+    alive: dict[tuple[str, str], list[dict]] = defaultdict(list)       # (file, key) -> owners
+    removed: dict[tuple[str, str], list[_Removal]] = defaultdict(list)
+    removed_by_agent: dict[tuple[str, str], list[tuple[str, _Removal]]] = defaultdict(list)
+    grouped: Counter = Counter()
+    meta: dict[tuple, dict] = {}
+    touches: list[tuple[str, str, int]] = []
+
+    def event(kind: str, file: str, by: dict, of: dict) -> tuple:
+        gk = (kind, file, by["seq"], of["seq"])
+        grouped[gk] += 1
+        meta[gk] = {"by": by, "of": of}
+        return gk
+
+    for group in _commit_groups(edits):
+        rem, add = [], []
+        for e in group:
+            for line in e["removed"]:
+                t = tokens(line)
+                if t:
+                    rem.append(_Line(e, e["file"], "".join(t), t))
+            for line in e["added"]:
+                t = tokens(line)
+                if t:
+                    add.append(_Line(e, e["file"], "".join(t), t))
+        agent, epoch = group[0]["agent"], group[0]["epoch"]
+
+        # 1. moves, reorders, reindents, reformatting: same tokens removed and added in this edit
+        for same_file in (True, False):
+            for r in rem:
+                if r.done:
+                    continue
+                for a in add:
+                    if not a.done and a.key == r.key and (a.file == r.file) == same_file:
+                        r.done = a.done = True
+                        if a.file != r.file and alive[(r.file, r.key)]:
+                            alive[(a.file, a.key)].append(alive[(r.file, r.key)].pop())
+                        break
+
+        # 2. rewrapping: a few lines replaced by a few lines with the same tokens
+        for f in {x.file for x in rem}:
+            R = [x for x in rem if x.file == f and not x.done]
+            A = [x for x in add if x.file == f and not x.done]
+            for lr in range(1, REWRAP_MAX + 1):
+                for la in range(1, REWRAP_MAX + 1):
+                    if lr == la == 1:
+                        continue
+                    for i in range(len(R) - lr + 1):
+                        rw = R[i:i + lr]
+                        if any(x.done for x in rw):
+                            continue
+                        joined = "".join(x.key for x in rw)
+                        for j in range(len(A) - la + 1):
+                            aw = A[j:j + la]
+                            if not any(x.done for x in aw) and "".join(x.key for x in aw) == joined:
+                                owners = [alive[(f, x.key)].pop() for x in rw if alive[(f, x.key)]]
+                                for x in rw + aw:
+                                    x.done = True
+                                if owners:
+                                    for x in aw:
+                                        alive[(f, x.key)].append(owners[0])
+                                break
+
+        # 3. lines put back: by the agent that removed them in the same epoch (a move done in
+        #    two steps), or later or by someone else (an undo)
+        for a in add:
+            if a.done:
+                continue
+            own = [(f, r) for f, r in removed_by_agent[(agent, a.key)]
+                   if not r.used and r.edit["epoch"] == epoch]
+            if own:
+                f, r = own[-1]
+                r.used = a.done = True
+                if r.event:
+                    grouped[r.event] -= 1
+                if r.owner:
+                    alive[(a.file, a.key)].append(r.owner)
+                continue
+            earlier = [r for r in removed[(a.file, a.key)] if not r.used]
+            if earlier:
+                r = earlier[-1]
+                r.used = True
+                event("readd", a.file, a.edit, r.edit)
+                a.done = True
+                alive[(a.file, a.key)].append(a.edit)
+                touches.append((a.file, a.key, epoch))
+
+        # 4. extensions: a line replaced by one that keeps all its tokens and adds some
+        for r in rem:
+            if r.done:
+                continue
+            need = Counter(r.toks)
+            for a in add:
+                if not a.done and a.file == r.file and len(a.toks) > len(r.toks) and not (need - Counter(a.toks)):
+                    r.done = a.done = True
+                    if alive[(r.file, r.key)]:
+                        alive[(r.file, r.key)].pop()
+                    alive[(a.file, a.key)].append(a.edit)
+                    touches += [(r.file, r.key, epoch), (a.file, a.key, epoch)]
+                    break
+
+        # 5. what is left really changed
+        for r in rem:
+            if r.done:
+                continue
+            owner = alive[(r.file, r.key)].pop() if alive[(r.file, r.key)] else None
+            gk = event("delete", r.file, r.edit, owner) if owner else None
+            rec = _Removal(r.edit, owner, gk)
+            removed[(r.file, r.key)].append(rec)
+            removed_by_agent[(agent, r.key)].append((r.file, rec))
+            touches.append((r.file, r.key, epoch))
+        for a in add:
+            if not a.done:
+                alive[(a.file, a.key)].append(a.edit)
+                touches.append((a.file, a.key, epoch))
+    return _events(grouped, meta), touches
+
+
+def detect_undos(edits: list[dict], strict: bool = True) -> list[UndoEvent]:
+    return _strict_pass(edits)[0] if strict else _detect_undos_legacy(edits)
+
+
+def _detect_undos_legacy(edits: list[dict]) -> list[UndoEvent]:
     added_alive: dict[tuple[str, str], list[dict]] = defaultdict(list)
     removed: dict[tuple[str, str], list[dict]] = defaultdict(list)
     grouped: Counter = Counter()
@@ -103,23 +298,22 @@ def detect_undos(edits: list[dict]) -> list[UndoEvent]:
                 meta[gk] = {"by": e, "of": prior}
             added_alive[key].append(e)
 
-    events = []
-    for gk, n in grouped.items():
-        by, of = meta[gk]["by"], meta[gk]["of"]
-        events.append(UndoEvent(kind=gk[0], file=gk[1], by_agent=by["agent"], by_seq=by["seq"],
-                                by_epoch=by["epoch"], of_agent=of["agent"], of_seq=of["seq"],
-                                of_epoch=of["epoch"], n_lines=n))
-    return sorted(events, key=lambda ev: ev.by_seq)
+    return _events(grouped, meta)
 
 
-def churn(edits: list[dict], window_epochs: int = 3) -> int:
-    """Same-line churn: nontrivial lines touched in 2+ edits within `window_epochs` epochs."""
+def churn(edits: list[dict], window_epochs: int = 3, strict: bool = True) -> int:
+    """Same-line churn: nontrivial lines touched in 2+ edits within `window_epochs` epochs.
+    In strict mode moves, reindents and reformatting do not count as touches."""
     touches: dict[tuple[str, str], list[int]] = defaultdict(list)
-    for e in edits:
-        for line in e["added"] + e["removed"]:
-            k = norm(line)
-            if k is not None:
-                touches[(e["file"], k)].append(e["epoch"])
+    if strict:
+        for f, k, ep in _strict_pass(edits)[1]:
+            touches[(f, k)].append(ep)
+    else:
+        for e in edits:
+            for line in e["added"] + e["removed"]:
+                k = norm(line)
+                if k is not None:
+                    touches[(e["file"], k)].append(e["epoch"])
     n = 0
     for eps in touches.values():
         eps.sort()
@@ -194,6 +388,7 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
         "max_depth_reached": max(depths.values(), default=0),
         "epochs_reaching_depth2": sum(1 for ep in epochs if ep.get("max_depth_reached", 0) >= 2),
         "max_effective_depth": max((ep.get("effective_depth", 0) for ep in epochs), default=0),
+        "undo_detector": "strict",
         "edits": len(edits),
         "undo_events": len(undos),
         "cross_agent_undo_events": len(cross),
