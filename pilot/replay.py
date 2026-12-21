@@ -14,6 +14,10 @@ between runs of the same state is flaky and left out.
   unknown: B or A collected no tests (could not be run).
 The same split with E in place of A is reported as an edit-level check.
 Reverts (lines put back after another agent removed them) are listed with no test split.
+
+Wasted spend: each agent's spend times the share of the lines it added that another agent later
+overwrote in an unneeded overwrite (capped at 1), summed over agents; reported for within-round
+overwrites and for all of them, in USD, as a share of the run's spend and per solved stage.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import tarfile
 from collections import Counter
 from pathlib import Path
 
-from .metrics import detect_undos, read_jsonl
+from .metrics import detect_undos, read_jsonl, tokens
 from .sandbox import LocalSandbox, Sandbox
 
 
@@ -145,7 +149,33 @@ def replay_cell(cell: Path, sandbox_for, work: Path, reps: int = 2, timeout: int
                        broke=broke, fixed=fixed, test_effect_edit=cls_e, broke_edit=broke_e,
                        fixed_edit=fixed_e)
         rows.append(row)
-    return {"events": rows, "summary": summarize(rows), "states_tested": len(shas), "reps": reps}
+    meta = json.loads((cell / "run.json").read_text()) if (cell / "run.json").exists() else {}
+    costs = {e["agent"]: e.get("cost_usd", 0.0) for e in events_log if e["type"] == "agent_end"}
+    solved = sum(1 for st in meta.get("stages", []) if st.get("solved")) or None
+    summary = summarize(rows)
+    summary["spend"] = wasted_spend(rows, edits, costs, solved)
+    return {"events": rows, "summary": summary, "states_tested": len(shas), "reps": reps}
+
+
+def wasted_spend(rows: list[dict], edits: list[dict], costs: dict[str, float],
+                 stages_solved: int | None) -> dict:
+    added = Counter()
+    for e in edits:
+        added[e["agent"]] += sum(1 for line in e["added"] if tokens(line))
+    total = sum(costs.values())
+    out = {"run_usd": round(total, 4), "stages_solved": stages_solved,
+           "usd_per_solved_stage": round(total / stages_solved, 4) if stages_solved else None}
+    for scope in ("within_round", "all"):
+        lost = Counter()
+        for r in rows:
+            if (r["kind"] == "overwrite" and r.get("test_effect") == "unneeded"
+                    and (scope == "all" or r["within_round"])):
+                lost[r["of_agent"]] += r["n_lines"]
+        usd = sum(costs.get(a, 0.0) * min(1.0, n / added[a]) for a, n in lost.items() if added[a])
+        out[f"wasted_usd_{scope}"] = round(usd, 4)
+        out[f"wasted_share_{scope}"] = round(usd / total, 4) if total else None
+        out[f"wasted_per_solved_stage_{scope}"] = round(usd / stages_solved, 4) if stages_solved else None
+    return out
 
 
 def summarize(rows: list[dict]) -> dict:

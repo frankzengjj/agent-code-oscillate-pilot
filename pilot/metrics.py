@@ -401,6 +401,9 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
             if k != "cost":
                 usage[k] += v
     test_series = [ep["n_passed_after"] for ep in epochs if ep.get("n_passed_after") is not None]
+    cost = sum(c.get("cost_usd", 0) for c in calls)
+    solved = (sum(1 for st in meta["stages"] if st.get("solved")) if meta.get("stages")
+              else int(bool(epochs) and epochs[-1].get("gap_after") == 0))
 
     return {
         "task_id": meta.get("settings", {}).get("task_id"),
@@ -437,7 +440,8 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
         "stages": len(meta.get("stages", [])) or 1,
         "stages_solved": sum(1 for st in meta.get("stages", []) if st.get("solved")),
         "stage_by_epoch": [ep.get("stage", 1) for ep in epochs],
-        "cost_usd": round(sum(c.get("cost_usd", 0) for c in calls), 3),
+        "cost_usd": round(cost, 3),
+        "spend_per_solved_stage": round(cost / solved, 4) if solved else None,
         "llm_calls": len(calls),
         "tokens": dict(usage),
     }

@@ -1,6 +1,6 @@
 """Experimental conditions and run settings.
 
-Only the topology changes between base conditions C0-C4. Model, effort, prompts,
+Only the topology changes between base conditions C0-C4 and C6. Model, effort, prompts,
 tools, per-epoch budget and agent count are shared, so depth is not confounded
 with compute or agent count: every multi-agent condition builds a tree of exactly
 `max_agents` agents in forced mode (see EpochTree's quota rule).
@@ -25,6 +25,7 @@ class Condition:
     max_agents: int         # total agents per epoch, root included
     max_children: int       # children per spawn_agents call
     isolated_worktrees: bool  # children work in their own git worktree and are merged back
+    concurrent: bool = False  # shared workspace only: siblings run at the same time in one copy
 
 
 CONDITIONS: dict[str, Condition] = {
@@ -39,6 +40,11 @@ CONDITIONS: dict[str, Condition] = {
                     max_agents=7, max_children=3, isolated_worktrees=True),
     "C4": Condition("C4", "Nested depth 3, worktree per agent + merge", max_depth=3,
                     max_agents=7, max_children=3, isolated_worktrees=True),
+    # C3's tree, but every agent edits one shared working copy and siblings run at the same
+    # time, as in C3: the C3 vs C6 contrast changes only the workspace.
+    "C6": Condition("C6", "Nested depth 2, one shared working copy, siblings at the same time",
+                    max_depth=2, max_agents=7, max_children=3, isolated_worktrees=False,
+                    concurrent=True),
 }
 
 FLAGS = {"sib": "sibling context shown", "log": "shared design log"}

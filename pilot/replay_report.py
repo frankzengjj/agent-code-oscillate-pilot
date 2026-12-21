@@ -44,7 +44,35 @@ def render(rows: list[dict]) -> str:
             out.append(f"| **median** | **{cond}** | | " +
                        " | ".join(f"{statistics.median(vals[k]):g}" for k, _ in TIERS) + " |")
         out.append("")
+    spend_cols = [("usd_per_solved_stage", "$ per solved stage", 3),
+                  ("wasted_usd_within_round", "wasted $ (within-round)", 3),
+                  ("wasted_share_within_round", "wasted share (within-round)", 3),
+                  ("wasted_per_solved_stage_within_round", "wasted $ per solved stage (within-round)", 4),
+                  ("wasted_usd_all", "wasted $ (all)", 3), ("wasted_share_all", "wasted share (all)", 3),
+                  ("wasted_per_solved_stage_all", "wasted $ per solved stage (all)", 4)]
+    if any("spend" in r["summary"] for r in rows):
+        out += ["## Wasted spend", "",
+                "Each agent's spend times the share of its added lines that another agent later overwrote "
+                "in an unneeded overwrite (capped at 1), summed over agents.", "",
+                "| repo | cond | seed | solved stages | " + " | ".join(c[1] for c in spend_cols) + " |",
+                "|---|---|---|---|" + "---|" * len(spend_cols)]
+        by_cond = defaultdict(lambda: defaultdict(list))
+        for r in rows:
+            sp = r["summary"].get("spend", {})
+            out.append(f"| {r['repo']} | {r['cond']} | {r['seed']} | {sp.get('stages_solved', '–')} | " +
+                       " | ".join(_f(sp.get(k), nd) for k, _, nd in spend_cols) + " |")
+            for k, _, _ in spend_cols:
+                if sp.get(k) is not None:
+                    by_cond[r["cond"]][k].append(sp[k])
+        for cond, vals in sorted(by_cond.items()):
+            out.append(f"| **median** | **{cond}** | | | " + " | ".join(
+                _f(statistics.median(vals[k]), nd) if vals[k] else "–" for k, _, nd in spend_cols) + " |")
+        out.append("")
     return "\n".join(out)
+
+
+def _f(x, nd: int) -> str:
+    return "–" if x is None else f"{x:.{nd}f}"
 
 
 def main() -> None:

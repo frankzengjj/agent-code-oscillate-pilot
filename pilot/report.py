@@ -73,11 +73,13 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
                       " - consider more epochs per run, larger test gaps, or pooling events across repos."))
 
     lines += ["", "## Spend matching", "",
-              "Mean model spend per epoch, and each run's total spend relative to the C0 run of the same "
-              "task and seed (1.00 = matched).", ""]
+              "Mean model spend per epoch, each run's total spend relative to the C0 run of the same "
+              "task and seed (1.00 = matched), and spend per solved stage (the share of it wasted on "
+              "unneeded rework comes from the test replay).", ""]
     c0 = {(m["task_id"], m["seed"]): m for m in runs if m["condition"] == "C0"}
     lines += ["| condition | budget mode | runs | mean epochs | $ per epoch | turns per epoch | "
-              "spend vs C0 (median) | per-epoch spend vs C0 (median) |", "|" + "---|" * 8]
+              "spend vs C0 (median) | per-epoch spend vs C0 (median) | $ per solved stage (median) |",
+              "|" + "---|" * 9]
     for cond in sorted({m["condition"] for m in runs}):
         g = [m for m in runs if m["condition"] == cond]
         ratios, ep_ratios = [], []
@@ -92,7 +94,8 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
             f"{statistics.mean(m['epochs_run'] for m in g):.1f}",
             fmt(_mean(m.get("cost_per_epoch") for m in g), 3), fmt(_mean(m.get("turns_per_epoch") for m in g), 0),
             fmt(statistics.median(ratios)) if ratios else "–",
-            fmt(statistics.median(ep_ratios)) if ep_ratios else "–"]) + " |")
+            fmt(statistics.median(ep_ratios)) if ep_ratios else "–",
+            _median_fmt([m.get("spend_per_solved_stage") for m in g], 3)]) + " |")
 
     if any("chain_collected_start" in m for m in runs):
         lines += ["", "## Chain health", "",
@@ -131,6 +134,11 @@ def _depth(cond: str | None) -> int:
         return parse_condition(cond or "C0")[0].max_depth
     except ValueError:
         return 0
+
+
+def _median_fmt(vals, nd=2) -> str:
+    vals = [v for v in vals if v is not None]
+    return fmt(statistics.median(vals), nd) if vals else "–"
 
 
 def _mean(vals):

@@ -11,6 +11,11 @@ replayed as chains of about 30 test milestones.
 | C2 | Orchestrator-worker | 1 | 7 (1 + 6) | worktree per agent, merged back |
 | C3 | Nested | 2 | 7 (1 + 3 + 3) | worktree per agent, merged back |
 | C4 | Nested | 3 | 7 (1 + 2 + 2 + 2) | worktree per agent, merged back |
+| C6 | Nested | 2 | 7 (1 + 3 + 3) | one shared working copy; siblings run at the same time, as in C3 |
+
+C3 and C6 differ only in the workspace. In C6 every file change (an edit, a write or a bash command) runs
+one at a time and is committed under its agent before the next starts, so siblings see each other's edits at
+once, with no merge, and every edit keeps its author. Model calls still run in parallel.
 
 Flags can be added to any condition id, e.g. `C3+log` or `C2+sib`:
 
@@ -99,8 +104,11 @@ overwriting agent's last commit that round, i.e. what it handed back). Each stat
 whose result differs are dropped as flaky. With broke = passing at B and not at A, and fixed = passing at A
 and not at B: **breaking** if anything broke, **needed** if nothing broke and something was fixed,
 **unneeded** if no test changed, **unknown** if a state could not be tested. The same split with E instead
-of A is the edit-level check. Start it from Actions > replay with the pilot run's id; results go to the
-`results` branch under `runs/<id>/replay`.
+of A is the edit-level check. **Wasted spend**: each agent's spend times the share of the lines it added that
+another agent later overwrote in an unneeded overwrite (capped at 1), summed over agents; reported in USD, as
+a share of the run's spend and per solved stage, within-round and overall. The pilot workflow starts the
+replay by itself once its results are saved; it can also be started from Actions > replay with a pilot run's
+id. Results go to the `results` branch under `runs/<id>/replay`.
 
 ## Setup
 

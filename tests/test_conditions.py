@@ -59,7 +59,7 @@ def test_condition_flags_parse():
         parse_condition("C0+sib")
 
 
-@pytest.mark.parametrize("condition,depth", [("C1", 1), ("C2", 1), ("C3", 2), ("C4", 3)])
+@pytest.mark.parametrize("condition,depth", [("C1", 1), ("C2", 1), ("C3", 2), ("C4", 3), ("C6", 2)])
 def test_every_multi_agent_condition_builds_a_seven_agent_tree(tmp_path: Path, condition, depth):
     """Greedy agents ask for 6 sub-agents each; the quota rule trims every tree to 7 agents
     at the condition's full depth, so depth is not confounded with agent count."""
@@ -146,3 +146,45 @@ def test_tree_stops_at_the_yoked_turn_budget(tmp_path: Path):
     ep = json.loads((run_dir / "logs" / "epochs.jsonl").read_text().splitlines()[0])
     assert ep["budget_turns"] == 9 and ep["budget_exhausted"]
     assert 9 <= ep["turns"] <= 9 + 2                 # parallel agents may overshoot by one call each
+
+
+def test_c6_siblings_share_one_copy_at_the_same_time(tmp_path: Path):
+    """C6: siblings run concurrently in one working copy, see each other's edits right away
+    (no merge), and every edit stays attributed to the agent that made it."""
+    import threading
+    import time
+
+    from pilot.metrics import detect_undos, read_jsonl
+
+    both_running = threading.Barrier(2, timeout=10)  # fails if siblings ran one after another
+    calc = tmp_path / "run" / "wt" / "main" / "src" / "calc.py"
+
+    def policy(agent, messages):
+        turn = (len(messages) - 1) // 2
+        if agent == "e1:r":
+            if turn == 0:
+                return [tool("spawn_agents", subtasks=[{"title": "a", "instructions": "add a limit"},
+                                                       {"title": "b", "instructions": "tune the limit"}])]
+            return [text("done")]
+        if turn == 0:
+            both_running.wait()
+            if agent == "e1:r.1":
+                return [tool("edit_file", path="src/calc.py", old_str="    return 0\n",
+                             new_str="    return 0\n\n\nLIMIT_VALUE = 10\n")]
+            for _ in range(100):  # the sibling's edit shows up in the shared copy, unmerged
+                if "LIMIT_VALUE = 10" in calc.read_text():
+                    break
+                time.sleep(0.05)
+            return [tool("edit_file", path="src/calc.py", old_str="LIMIT_VALUE = 10", new_str="LIMIT_VALUE = 20")]
+        return [text("done")]
+
+    m, run_dir = run(tmp_path, "C6", policy, spawn_mode="natural")
+    assert m["agents_total"] == 3 and m["merge_conflicts"] == 0
+    events = read_jsonl(run_dir / "logs" / "events.jsonl")
+    assert not [e for e in events if e["type"] == "merge"]
+    edits = read_jsonl(run_dir / "logs" / "edits.jsonl")
+    assert {(e["agent"], tuple(e["added"])) for e in edits} >= {("e1:r.1", ("", "", "LIMIT_VALUE = 10")),
+                                                                ("e1:r.2", ("LIMIT_VALUE = 20",))}
+    parents = {e["agent"]: e["parent"] for e in events if e["type"] == "agent_start"}
+    [u] = [u for u in detect_undos(edits) if u.cross_agent]
+    assert (u.by_agent, u.of_agent, u.relation(parents)) == ("e1:r.2", "e1:r.1", "sibling")

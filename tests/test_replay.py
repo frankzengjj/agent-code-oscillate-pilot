@@ -97,3 +97,17 @@ def test_replay_report_table(tmp_path):
     text = render(load(out))
     assert "| toy | C3 | s1 | 0 | 1 | 0 | 0 | 0 | 1 | 1 |" in text
     assert "| **median** | **C3** |" in text
+
+
+def test_wasted_spend_charges_the_overwritten_agent():
+    from pilot.replay import wasted_spend
+    edits = [{"agent": "a", "added": ["value_one = 1", "value_two = 2", "value_three = 3", "value_four = 4"]},
+             {"agent": "b", "added": ["value_five = 5", "    pass", ""]}]
+    rows = [{"kind": "overwrite", "of_agent": "a", "n_lines": 1, "within_round": True, "test_effect": "unneeded"},
+            {"kind": "overwrite", "of_agent": "a", "n_lines": 1, "within_round": False, "test_effect": "unneeded"},
+            {"kind": "overwrite", "of_agent": "b", "n_lines": 1, "within_round": True, "test_effect": "needed"},
+            {"kind": "revert", "of_agent": "b", "n_lines": 1, "within_round": True}]
+    sp = wasted_spend(rows, edits, {"a": 2.0, "b": 1.0}, stages_solved=4)
+    assert sp["usd_per_solved_stage"] == 0.75
+    assert sp["wasted_usd_within_round"] == 0.5 and sp["wasted_usd_all"] == 1.0
+    assert sp["wasted_share_all"] == round(1 / 3, 4) and sp["wasted_per_solved_stage_all"] == 0.25

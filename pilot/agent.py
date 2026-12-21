@@ -16,6 +16,7 @@ C3 1+3+3, C4 1+2+2+2, whatever order parallel children happen to run in.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -143,6 +144,9 @@ class EpochTree:
         self.traj_dir = traj_dir
         self.nodes: dict[str, AgentNode] = {}
         self._lock = threading.Lock()
+        # Agents that share one working copy change it one tool call at a time, and each change
+        # is committed under its agent before the next starts, so every edit keeps its author.
+        self._wt_lock = threading.RLock() if not self.cond.isolated_worktrees else None
         self.merge_results: list[dict] = []
 
     # ---------------- public ----------------
@@ -170,6 +174,9 @@ class EpochTree:
         }
 
     # ---------------- internals ----------------
+    def _changing_files(self):
+        return self._wt_lock if self._wt_lock is not None else contextlib.nullcontext()
+
     def _new_node(self, node_id: str, parent: str | None, depth: int, wt: Path, title: str) -> AgentNode:
         node = AgentNode(id=node_id, parent=parent, depth=depth, epoch=self.epoch, wt=wt, task_title=title)
         with self._lock:
@@ -251,7 +258,8 @@ class EpochTree:
         except Exception as e:  # keep the run going; record the failure
             node.end_reason = f"error: {e!r}"[:500]
         finally:
-            self.ws.capture(node.wt, node.id, self.epoch, "final")
+            with self._changing_files():
+                self.ws.capture(node.wt, node.id, self.epoch, "final")
             self._save_trajectory(node, system, messages)
             self.ws.log_event(type="agent_end", agent=node.id, epoch=self.epoch, depth=node.depth,
                               turns=node.turns, tool_calls=node.tool_calls, edits=node.edits,
@@ -276,11 +284,17 @@ class EpochTree:
     def _exec_tool(self, node: AgentNode, tu: dict) -> dict:
         node.tool_calls += 1
         name, inp = tu["name"], tu.get("input") or {}
-        is_error = False
         gated = self._must_spawn(node)
         if gated and name in ("write_file", "edit_file"):
             return {"type": "tool_result", "tool_use_id": tu["id"], "is_error": True,
                     "content": "Error: delegation is required first. Call spawn_agents before editing files."}
+        if name in ("bash", "write_file", "edit_file"):
+            with self._changing_files():
+                return self._run_tool(node, tu, name, inp, gated)
+        return self._run_tool(node, tu, name, inp, gated)
+
+    def _run_tool(self, node: AgentNode, tu: dict, name: str, inp: dict, gated: bool) -> dict:
+        is_error = False
         try:
             if name == "bash":
                 r = self.sandbox.run(inp["command"], node.wt, self.s.bash_timeout_s)
@@ -366,7 +380,8 @@ class EpochTree:
         subtasks = subtasks[:k]
         leftover = node.quota - len(subtasks)
         node.quota = 0
-        self.ws.capture(node.wt, node.id, self.epoch, "pre_spawn")
+        with self._changing_files():
+            self.ws.capture(node.wt, node.id, self.epoch, "pre_spawn")
 
         children: list[tuple[AgentNode, str]] = []
         for j, st in enumerate(subtasks):
@@ -381,11 +396,11 @@ class EpochTree:
             instr = children[j][1]
             return instr + (self._team_context(node, subtasks, j, done) if self.s.sibling_context else "")
 
-        if self.cond.isolated_worktrees:
+        if self.cond.isolated_worktrees or self.cond.concurrent:
             briefs = [brief(j, []) for j in range(len(children))]
             with ThreadPoolExecutor(max_workers=len(children)) as pool:
                 list(pool.map(lambda j: self._run_agent(children[j][0], briefs[j]), range(len(children))))
-        else:  # shared workspace: run one after another in the parent's tree
+        else:  # shared workspace (C1): run one after another in the parent's tree
             for j, (child, _) in enumerate(children):
                 self._run_agent(child, brief(j, [c for c, _ in children[:j]]))
 
