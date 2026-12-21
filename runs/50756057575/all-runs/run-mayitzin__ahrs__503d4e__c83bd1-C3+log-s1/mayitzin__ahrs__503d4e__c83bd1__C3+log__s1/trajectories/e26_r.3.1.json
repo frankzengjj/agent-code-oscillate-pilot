@@ -1,0 +1,560 @@
+{
+ "agent": "e26:r.3.1",
+ "parent": "e26:r.3",
+ "depth": 2,
+ "system": "You are a software engineering agent maintaining a Python repository.\nYour agent id: AGENT_ID=e26:r.3.1\nRepository root (your working copy): /tmp/pilot/cell/run/wt/e26_r.3.1\nRun tests with: PYTHONPATH=src:. python -m pytest tests -q\nRules:\n- Do not modify anything under tests/. Changes there are reverted automatically.\n- Make focused, high-quality changes that keep the code easy to change later.\n- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.\n\nShared design log: other agents, now and in later sessions, rely on it to understand the design.\n- Before a structural change (adding or removing an abstraction, renaming, moving code between modules,\n  changing a data format), check the log, then record your decision with log_decision.\n- Do not reverse a logged decision unless you first log the reversal (reverses=<entry number>) and why.",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Repo root is your working copy. Do NOT modify anything under tests/. Do NOT edit ahrs/filters/angular.py.\n\nGoal: make `ahrs.utils.metrics.euclidean` angular-aware for stacked (trajectory) inputs while keeping its current contract for 1-D vectors. The design is already logged (design log entries #25 and #26) - read the log first if you want context, but do not log new decisions.\n\nImplement in `ahrs/utils/metrics.py`:\n\n1. Add a private module-level helper:\n\n    def _wrap_angles(angles):\n        \"\"\"Wrap angles into the interval [-pi, pi].\"\"\"\n        return (angles + np.pi) % (2.0 * np.pi) - np.pi\n\n   (place it near the other private helpers at the top of the module).\n\n2. Change `euclidean(x, y, **kwargs)` body. KEEP `x, y = np.copy(x), np.copy(y)` and KEEP the existing shape-mismatch ValueError with its exact current message (`f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\"`). Then:\n   - if `'axis' in kwargs`: return `np.linalg.norm(x-y, **kwargs)` (unchanged, no wrapping);\n   - elif `x.ndim > 1`: return `np.linalg.norm(_wrap_angles(x-y), axis=-1)` (per-sample distance, shape (N,), matching chordal/qad aggregation);\n   - else (1-D vector): return `np.linalg.norm(x-y, **kwargs)` (plain, unwrapped).\n\n   Important: the 1-D branch must NOT wrap, because tests pin `euclidean(np.array([1,2,3]), np.array([4,5,6])) == 5.196152422706632` (component difference 3 > pi must not be wrapped).\n\n3. Update the docstring to describe this behaviour clearly: values in [0, pi*sqrt(3)] per sample for angular trajectories; plain Euclidean for 1-D vectors; explicit `axis` kwarg forwarded to numpy.linalg.norm unchanged. Keep the existing Examples section coherent with the new behaviour (the existing example already shows `euclidean(angles, noisy)` and the axis=0 / axis=1 variants - make sure the narrative matches: stacked without axis returns per-sample distances).\n\nAlso add an entry under `## [Unreleased]` -> `### Changed` in `CHANGELOG.md` documenting BOTH of these companion changes:\n  (a) `ahrs.utils.metrics.euclidean` is now angular-aware and returns the distance per sample for stacked inputs;\n  (b) `AngularRate` in `ahrs/filters/angular.py` now exposes `W` as the Euler angles and `R` as the rotation matrices derived from the estimated quaternions `Q`.\nYou own CHANGELOG.md. Do NOT edit ahrs/filters/angular.py (another agent implements (b) in parallel; just document it).\n\nVerification you MUST run and report the exact output/numbers:\n  PYTHONPATH=src:. python -m pytest tests/test_metrics.py -q   (must be all-pass)\n  PYTHONPATH=src:. python -c \"import numpy as np, ahrs; S=ahrs.Sensors(num_samples=1000, in_degrees=False); gyr=np.copy(S.gyroscopes); ref=ahrs.QuaternionArray(S.quaternions).to_angles(); ar=ahrs.filters.AngularRate(gyr=gyr); W=ahrs.QuaternionArray(ar.Q).to_angles(); print('euc mean', np.nanmean(ahrs.utils.metrics.euclidean(ref, W)))\"\n  (expect ~0.18; note this depends on the parallel AngularRate change which may or may not be present in your copy - if ar.Q does not exist yet, just report that and still report the metrics numbers)\n  Also confirm `ahrs.utils.metrics.euclidean(np.array([1,2,3]), np.array([4,5,6]))` still equals 5.196152422706632.\n\nReport back: files changed, a concise diff summary, the printed numbers, and the pytest summary line.\n\nShared design log:\n#1 [e2:r] DCM(euler=(seq, angles)) accepts seq as: a string/list of axis characters ('x','zyz',['x','y']), an integer axis index (0->x, 1->y, 2->z), or None (defaults to a single rotation about 'z'). - The updated test suite requires the flexible Euler sequence forms, and this keeps the constructor's input contract in one place.\n#2 [e3:r] Add a private module-level normalizer `_euler_sequence(seq)` in ahrs/common/dcm.py that maps the DCM `euler=(seq, angles)` sequence into a canonical string/list of axis characters (str pass-through, list/tuple of chars, int 0/1/2 -> 'x'/'y'/'z', None -> 'z'). DCM.__new__ keeps ownership of the (tuple, length-2) contract and delegates sequence interpretation to this helper. - Design log #1 fixes the accepted sequence forms at the constructor; a single named normalizer keeps that input contract in one testable place and avoids duplicating branch logic in rot_seq.\n#3 [e5:r.2] In ahrs/filters/tilt.py, Tilt returns/stores angles in RADIANS under representation='angles' (drop *RAD2DEG), exposes them as self.angles whenever they are computed (constructor/`_compute_all` and `estimate`), and treats the deprecated `as_angles=True` kwarg as an alias for representation='angles'. - Quaternion.to_angles and Sensors.ang_pos are radians, so Tilt must match; the test requires tilt.angles and radian output.\n#4 [e7:r.2] In ahrs/filters/angular.py, add private module-level validation helpers (`_validate_gyroscope` -> normalized float ndarray, `_validate_quaternion` -> normalized-shape float array, `_validate_positive_scalar` for frequency/Dt) and call them from AngularRate.__init__ before any computation. The public `integrate_angular_positions` stays tolerant (its existing light checks unchanged) because external filters may call it directly. - The constructor is the single input boundary for the estimator; named helpers keep the strict type/shape/normalization contract testable in one place while not tightening the shared integration method.\n#5 [e7:r] In ahrs/filters/aqua.py, the public helper `adaptive_gain(a_local, alpha_bar=0.1, t1=0.1, t2=0.2, g=GRAVITY)` takes the measured local acceleration as its first positional argument and names the static gain `alpha_bar` (was `gain`); it returns `alpha_bar * f(e_m)` with the thresholds t1/t2 unchanged. - The updated test suite calls `adaptive_gain(acc)` and `adaptive_gain(acc, alpha_bar=...)`, which fixes this input contract. - New test suite calls adaptive_gain(a_local) and adaptive_gain(a_local, alpha_bar=...); the old positional `gain` first argument made that impossible.\n#6 [e7:r] Estimator constructor/factory input validation for numeric scalars (frequency, Dt, alpha, beta, threshold...) and for 3-axis vector/array inputs is expressed with private helpers in ahrs/utils/core.py: `_assert_numeric(item, item_name, min_value=None)` and `_assert_vector_of_length(item, length=3, item_name='vector')`, alongside the existing `_assert_numerical_iterable`. - One place for the TypeError/ValueError contract keeps the many estimators' validation consistent and easy to evolve. - Repetitive ad-hoc type/value checks are spreading across filter modules; a single named helper keeps the validated-input contract testable and consistent.\n#7 [e12:r.2] In ahrs/filters/aqua.py, validate acc/mag/gyr array inputs at the input boundary using `_assert_vector_of_length` (from ahrs/utils/core.py), plus a private module-level helper `_assert_single_vector(item, item_name)` for `AQUA.estimate` that requires exactly shape (3,) and a non-zero norm. `AQUA.__init__` accepts (3,) or (N,3) and additionally requires acc and mag to have matching shapes. - The estimator is the single input boundary; reusing the core helpers (design log #6) and one small named helper keeps the TypeError/ValueError contract for constructors and `estimate` in one place without touching computations for valid inputs.\n#8 [e12:r.1.1] In ahrs/common/quaternion.py, add a private Quaternion._logarithm() -> np.ndarray holding the shared log computation (including a zero-vector-part guard returning [log||q||, 0, 0, 0]); the public `logarithm` property returns self._logarithm() and `log` stays a synonym returning self.logarithm. No public signatures change. - Both properties must return identical values and identity must not divide by the zero vector norm; one private helper keeps the math in a single place (DRY) and is the natural seam for the zero-vector guard.\n#9 [e14:r.3] In ahrs/common/geometry.py, circle() and ellipse() validate their inputs at the boundary, both delegate the parametric-point math to one private helper `_parametric_points(center, axes, phi, num_points)`, and return a private `np.ndarray` subclass (`_GeometryPoints`) that restores the pre-NumPy-2 `.ptp()` method. Public signatures of circle/ellipse remain unchanged. - The TestGeometry tests require the returned point arrays to support .ptp(), which NumPy 2 removed from ndarray, alongside .max()/.min()/shape; one shared math helper avoids duplicating the circle/ellipse equations and keeps the output contract in one place.\n#10 [e15:r] ahrs/common/frames.py: geo2rect(lat, lon, h, a=EARTH_EQUATOR_RADIUS, b=EARTH_POLAR_RADIUS) interprets lat/lon in DEGREES, validates lat in [-90, 90] and lon in [-180, 180] (ValueError outside), and returns ECEF [X, Y, Z] using the WGS84 ellipsoid. Add a single private `_ecef_to_geodetic(x, y, z, f, a)` Bowring implementation; public ecef2geodetic accepts either one 3-element array or three scalar args and returns [lat, lon, h] in degrees, while ecef2lla remains a backwards-compatible synonym del - The updated TestFrames calls geo2rect(0, 0, 0) / geo2rect(90, 0, 0) with degrees and validates 91/181 as errors, and calls ecef2geodetic(*ecef_coords) with three scalars; one shared conversion helper keeps the contract in one place and preserves the old ecef2lla name.\n#11 [e15:r] ahrs/common/geometry.py keeps returning the private _GeometryPoints ndarray subclass so points.ptp() remains available, but the subclass now makes element/slice/reduction results behave as base ndarrays or plain NumPy scalars (mean() etc. must support round()); public circle()/ellipse() signatures and the shared _parametric_points math helper are unchanged. - The updated TestGeometry calls assertAlmostEqual(circle[:-1, 0].mean(), ...), which currently gets an _GeometryPoints 0-d result without __round__; preserving .ptp() while returning ordinary scalars from reductions keeps both the old and new contracts.\n#12 [e17:r.1] ahrs/common/frames.py: change public `ecef2enu` from the 2-arg rotation-matrix function `ecef2enu(lat, lon)` to the 6-arg coordinate conversion `ecef2enu(x, y, z, lat0, lon0, h0) -> [E, N, U]` (degrees for lat0/lon0, meters out); add `geodetic2ecef(lat, lon, h, a, b)` and `geodetic2enu(lat, lon, h, lat0, lon0, h0)` following design log #10's degree convention, and keep `enu2ecef(lat, lon)` (rotation matrix) unchanged. - The updated TestFrames requires the coordinate-conversion contract, and no o - TestFrames calls ecef2enu with 6 coordinate args; the old 2-arg rotation-matrix form had no other in-repo callers, so the signature is replaced rather than overloaded.\n#13 [e17:r.3.1] Research finding (no code change): the test target `international_gravity(10.0) == 9.781924844039924` is NOT reproducible by any standard ellipsoid/geodetic derivation tried (Intl1924, GRS67, GRS80/WGS84 x 3 m-definitions x beta-series orders x beta2 on/off, closed-form g_e, and Somigliana with k=(b*g_p)/(a*g_e)-1). All principled values at 10 deg land near 9.78186-9.78188 or 9.78204 (1930); the closest thing to the default target is the hard-coded 1948 table row (9.781926081282503, delta +1.237 - The default expectation looks like a fudge/arbitrary value rather than a derivable constant, so a future fixer should not waste time searching for a \"correct\" formula and should instead add the 1984 epoch row plus whatever explicit default the test demands. Recorded so the negative result is not re-derived.\n#14 [e18:r.1] ahrs/utils/wgs84.py: make `international_gravity` table-driven with a module-level private dict `_INTERNATIONAL_GRAVITY_EPOCHS` mapping epoch label -> (g_e, beta, beta1), a private `_gravity_from_epoch(lat_rad, g_e, beta, beta1)` holding the single closed-form expression, and a public `DEFAULT_EPOCH` constant. Add epoch rows '1984' (9.7803253359, 0.005302440112001998, 5.8e-6) and a non-year 'default' row (9.780371762953859, 5.2891e-3, 5.9e-6) that reproduces the test suite's reference value bit- - The updated test suite requires a bit-exact default and a 1984 row; a table + single-formula helper keeps epochs additive and avoids ad-hoc if-branches, while not overwriting published constants.\n#15 [e18:r.3] User-facing docs (README.md, CHANGELOG.md) reference `international_gravity` only through the pinned example values at latitude 10 (default -> 9.781924844039924, epoch '1984' -> 9.781882458192761); no doc file enumerates the epoch table, because docs/source/wgs84.rst uses `automodule` and the epoch table lives in the wgs84.py docstring owned by the function's owner. The README's old `international_gravity(50.0) -> 9.810786421572386` example (the 1930-epoch value) was replaced rather than recompu - Avoids inventing an unknown default-epoch value at latitude 50 and keeps the epoch list documented in exactly one place (the automodule docstring).\n#16 [e19:r.3] (reverses #12) ahrs/common/frames.py: `enu2ecef` changes from the 2-arg rotation-matrix form `enu2ecef(lat, lon)` to the 6-arg coordinate conversion `enu2ecef(e, n, u, lat0, lon0, h0) -> [X, Y, Z]` (inverse of `ecef2enu`). CHANGELOG.md documents this in [Unreleased] -> Changed. No docs/ change: frames is not exposed via an explicit signature (no frames.rst; docs/source/index.rst only names the submodule). - Reverses the \"keep enu2ecef(lat, lon) unchanged\" part of #12; the updated TestFrames requires the 6-arg coordinate-conversion contract.\n#17 [e19:r.1] (reverses #12) ahrs/common/frames.py: reverse the part of design log #12 that kept `enu2ecef(lat, lon)` as a 2-arg rotation matrix. Public `enu2ecef` becomes the 6-arg coordinate conversion `enu2ecef(e, n, u, lat0, lon0, h0) -> [X, Y, Z]` (lat0/lon0 degrees, meters out). The ENU->ECEF rotation matrix is preserved as a private module-level helper `_enu2ecef_matrix(lat_rad, lon_rad)` returning R.T (the ENU->ECEF matrix), and `ecef2enu` reuses it via its transpose. `geodetic2ecef`/`ecef2enu`/`geodetic2enu` public - The updated TestFrames::test_enu2ecef calls enu2ecef with 6 coordinate args and expects the exact inverse of ecef2enu; the old rotation-matrix form conflicted with this and has no other in-repo callers, while the matrix math is preserved via one shared helper.\n#18 [e19:r.1.1] Clarification of #17: `_enu2ecef_matrix` returns the TRUE transpose of `ecef2enu`'s ECEF->ENU matrix, i.e. rows [[-sin_lon, -sin_lat*cos_lon, cos_lat*cos_lon], [cos_lon, -sin_lat*sin_lon, cos_lat*sin_lon], [0, cos_lat, sin_lat]]. The older `enu2ecef(lat, lon)` matrix that had sin_lat/cos_lat swapped is NOT the transpose and must not be reused, because `ecef2enu` must stay byte-for-byte identical. - The literal helper snippet circulated with the task (the old buggy enu2ecef matrix) breaks test_ecef2enu/test_geodetic2enu; only the true R.T keeps both directions mutually inverse.\n#19 [e21:r] ahrs/common/frames.py: add public `aer2enu(az, el, r)` -> [E, N, U] and `enu2aer(e, n, u)` -> [az, el, r] as the standard spherical<->ENU conversions (az/el in degrees, r/slant range in meters), each validating its numeric scalars with `_assert_numeric` from ahrs/utils/core.py. - The updated TestFrames calls these two names directly; one degree-based convention matching ecef2enu/geodetic2enu keeps the frames module's input contract uniform, and the existing core scalar helper avoids new ad-hoc c - TestFrames requires aer2enu/enu2aer; validating via the existing core scalar/vector helpers keeps the module's input contract in one place.\n#20 [e21:r] ahrs/common/orientation.py: `ecompass` validates its `a` and `m` inputs at the function boundary with the core helpers (`_assert_numerical_iterable` / `_assert_vector_of_length`) instead of the current raw `np.copy(...).shape[-1]` access, so non-numeric/scalar inputs raise TypeError and length/shape mismatches raise ValueError before any math. - The updated TestEcompass expects TypeError for scalars/strings/bools and ValueError for wrong-length or mismatched inputs; the crash was an IndexError f - TestEcompass::test_wrong_input_vectors requires TypeError/ValueError instead of the current IndexError.\n#21 [e22:r.3] WMM2025 support: add a new data directory `ahrs/utils/WMM2025/` containing `WMM.COF` (format identical to WMM2015/WMM2020 COF: first line `epoch model modeldate`, then `n m g h gd hd` rows) and `WMM2025_TEST_VALUES.txt` (whitespace-separated, one `#`/header line then rows in the test suite's default key order [date, height, latitude, longitude, X, Y, Z, H, F, I, D, GV, ...]). `WMM.reset_date` selects the file by epoch bucket: date_dec < 2020.0 -> WMM2015/WMM.COF, 2020.0 <= date_dec < 2025.0 -> W - Tests load expected values from ahrs/utils/WMM2025/WMM2025_TEST_VALUES.txt and the 2025 epoch must be selectable; keeping the existing COF parser and test-file conventions unchanged makes the new epoch purely additive.\n#22 [e23:r.1.1] ahrs/utils/wgs84.py imports DEG2RAD from ..common.constants (not ..common); ahrs/utils/wmm.py imports ned2enu lazily inside the ENU-branch of the magnetic-field computation instead of at module level. - Breaks the ahrs.common <-> ahrs.utils 3-way circular import so `import ahrs` works; constant comes from its defining module and the frame helper is only needed at call time. - Module-level circular import made `import ahrs` fail; lazy import defers the frames dependency to runtime.\n#23 [e24:r] In ahrs/filters/angular.py, `AngularRate` exposes `self.W` = unwrapped integrated angular positions in radians (cumsum(gyr*Dt)) whenever `gyr` is given, independent of `method`; the single integration math lives in a private helper also used by the 'angles' branch of `integrate_angular_positions`. - The updated TestAngular::test_estimation reads `.W` from an AngularRate built with the default method but representation='angles', so W must not depend on method='integration'. - TestAngular::test_estimation requires AngularRate(...).W to be the integrated angular positions; keeping the integration math in one private helper avoids duplicating the cumsum/unwrap.\n#24 [e25:r] (reverses #23) (reverses #23) In ahrs/filters/angular.py, `AngularRate` always computes the estimated quaternions `self.Q` (N,4) when `gyr` is given, and exposes two derived views of that same estimate: `self.W` = Euler angles (`QuaternionArray(self.Q).to_angles()`, shape (N,3)) and `self.R` = rotation matrices (`QuaternionArray(self.Q).to_DCM()`, shape (N,3,3)). The single integration math stays in the private `_integrated_angles` helper and is still reachable through the public `integrate_angular_positions`. - TestAngular requires W and R to be views of the estimated attitude; the previous W = unwrapped integrated gyro positions is off by the integration drift and by 2*pi representation wraps.\n#25 [e25:r] ahrs/utils/metrics.py: `euclidean(x, y)` becomes an angular-aware distance. Component differences are wrapped into [-pi, pi] by a private module-level helper (`_wrap_angles`), and for stacked inputs (ndim > 1, no explicit `axis` kwarg) it returns the distance per sample (shape (N,)), matching the aggregation of `chordal`/`qad`; a single vector still returns a scalar and an explicit `axis` is forwarded to `numpy.linalg.norm` unchanged. - The documented value range [0, pi*sqrt(3)] only holds for a - TestAngular compares trajectories of Euler angles with `numpy.nanmean(euclidean(...))`; a total Frobenius norm can never be < 0.5 for a real estimate, and Euler-angle differences of the same attitude can differ by 2*pi.\n#26 [e26:r] Implement design log #25 as: `ahrs/utils/metrics.py` gains a private `_wrap_angles(diff)` helper (wraps into [-pi, pi]) used ONLY for stacked inputs. `euclidean(x, y)` keeps the plain `np.linalg.norm(x-y, **kwargs)` contract for 1-D vectors and whenever an explicit `axis` kwarg is passed; when `x.ndim > 1` and no `axis` is given it returns the per-sample distance `np.linalg.norm(_wrap_angles(x-y), axis=-1)` of shape (N,), matching `chordal`/`qad`. Separately, `AngularRate` exposes `self.W = Quat - Clarifies #25's wrap condition: tests/test_metrics.py::TestEuclidean::test_correct_values pins euclidean([1,2,3],[4,5,6]) == sqrt(27), so wrapping a 1-D difference of 3 (> pi) would break it, while TestAngular needs wrapped per-sample distances over (N,3) Euler-angle trajectories."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me start by reading the relevant files and the design log.\n\nLet me explore the repo.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-161ca3bf-4141-4e0a-82da-6d40991a08a2",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py"
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-fc98cb5d-6fa1-4622-bea2-22b82439cc71",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && git log --oneline -5 && echo \"---\" && sed -n '1,60p' CHANGELOG.md"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-161ca3bf-4141-4e0a-82da-6d40991a08a2",
+     "content": "    1  # -*- coding: utf-8 -*-\n    2  \"\"\"\n    3  Common metrics used in 3D Orientation representations.\n    4  \n    5  References\n    6  ----------\n    7  .. [Huynh] Huynh, D.Q. Metrics for 3D Rotations: Comparison and Analysis. J\n    8      Math Imaging Vis 35, 155-164 (2009).\n    9  .. [Kuffner] Kuffner, J.J. Effective Sampling and Distance Metrics for 3D Rigid\n   10      Body Path Planning. IEEE International Conference on Robotics and\n   11      Automation (ICRA 2004)\n   12  .. [Hartley] R. Hartley, J. Trumpf, Y. Dai, H. Li. Rotation Averaging.\n   13      International Journal of Computer Vision. Volume 101, Number 2. 2013.\n   14  \n   15  \"\"\"\n   16  \n   17  import numpy as np\n   18  from ..common.dcm import DCM\n   19  from typing import Union\n   20  \n   21  def _rotations_guard_clauses(R1: Union[list, np.ndarray], R2: Union[list, np.ndarray]) -> None:\n   22      \"\"\"\n   23      Checks validity of rotation matrices.\n   24  \n   25      Raises\n   26      ------\n   27      TypeError\n   28          If the rotation matrices are not valid types.\n   29      ValueError\n   30          If the rotation matrices are not valid shapes.\n   31  \n   32      \"\"\"\n   33      for label, rotation_matrix in zip(['R1', 'R2'], [R1, R2]):\n   34          if not isinstance(rotation_matrix, (list, np.ndarray)):\n   35              raise TypeError(f\"{label} must be an array. Got {type(rotation_matrix)}\")\n   36      r1, r2 = np.copy(R1), np.copy(R2)\n   37      for rotation_matrix in [r1, r2]:\n   38          if rotation_matrix.shape[-2:] != (3, 3):\n   39              raise ValueError(f\"Rotation matrices must be of shape (N, 3, 3) or (3, 3). Got {rotation_matrix.shape}.\")\n   40      r1_shape, r2_shape = r1.shape, r2.shape\n   41      if r1_shape != r2_shape:\n   42          raise ValueError(f\"Cannot compare R1 of shape {r1_shape} and R2 of shape {r2_shape}.\")\n   43  \n   44  def _quaternions_guard_clauses(q1: Union[list, np.ndarray], q2: Union[list, np.ndarray]) -> None:\n   45      \"\"\"\n   46      Checks validity of quaternions.\n   47  \n   48      Raises\n   49      ------\n   50      TypeError\n   51          If the quaternions are not valid types.\n   52      ValueError\n   53          If the quaternions are not valid shapes.\n   54  \n   55      \"\"\"\n   56      for label, quaternion in zip(['q1', 'q2'], [q1, q2]):\n   57          if not isinstance(quaternion, (list, np.ndarray)):\n   58              raise TypeError(f\"{label} must be an array. Got {type(quaternion)}\")\n   59      q1, q2 = np.copy(q1), np.copy(q2)\n   60      for quaternion in [q1, q2]:\n   61          if quaternion.shape[-1] != 4:\n   62              raise ValueError(f\"Quaternions must be of shape (N, 4) or (4,). Got {quaternion.shape}.\")\n   63      if q1.shape != q2.shape:\n   64          raise ValueError(f\"Cannot compare q1 of shape {q1.shape} and q2 of shape {q2.shape}\")\n   65  \n   66  def euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> float:\n   67      \"\"\"\n   68      Euclidean distance between two arrays as described in [Huynh]_:\n   69  \n   70      .. math::\n   71          d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n   72  \n   73      Accepts the same parameters as the function ``numpy.linalg.norm()``.\n   74  \n   75      This metric gives values in the range [0, :math:`\\\\pi\\\\sqrt{3}`]\n   76  \n   77      Parameters\n   78      ----------\n   79      x : array\n   80          M-by-N array to compare. Usually a reference array.\n   81      y : array\n   82          M-by-N array to compare.\n   83      mode : str\n   84          Mode of distance computation.\n   85  \n   86      Return\n   87      ------\n   88      d : float\n   89          Distance or difference between arrays.\n   90  \n   91      Examples\n   92      --------\n   93      >>> import numpy as np\n   94      >>> from ahrs.utils.metrics import euclidean\n   95      >>> num_samples = 5\n   96      >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n   97      >>> noisy = angles + np.random.randn(num_samples, 3)\n   98      >>> euclidean(angles, noisy)\n   99      2.585672169476804\n  100      >>> euclidean(angles, noisy, axis=0)\n  101      array([1.36319772, 1.78554071, 1.28032688])\n  102      >>> euclidean(angles, noisy, axis=1)     # distance per sample\n  103      array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n  104  \n  105      \"\"\"\n  106      x, y = np.copy(x), np.copy(y)\n  107      if x.shape != y.shape:\n  108          raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n  109      return np.linalg.norm(x-y, **kwargs)\n  110  \n  111  def chordal(R1: np.ndarray, R2: np.ndarray) -> Union[float, np.ndarray]:\n  112      \"\"\"\n  113      Chordal Distance\n  114  \n  115      The chordal distance between two rotations :math:`\\\\mathbf{R}_1` and\n  116      :math:`\\\\mathbf{R}_2` in SO(3) is the Euclidean distance between them in\n  117      the embedding space :math:`\\\\mathbb{R}^{3\\\\times 3}=\\\\mathbb{R}^9`\n  118      [Hartley]_:\n  119  \n  120      .. math::\n  121          d(\\\\mathbf{R}_1, \\\\mathbf{R}_2) = \\\\|\\\\mathbf{R}_1-\\\\mathbf{R}_2\\\\|_F\n  122  \n  123      where :math:`\\\\|\\\\mathbf{X}\\\\|_F` represents the Frobenius norm of the\n  124      matrix :math:`\\\\mathbf{X}`.\n  125  \n  126      The error lies within: [0, :math:`2\\\\sqrt{3}`]\n  127  \n  128      Parameters\n  129      ----------\n  130      R1 : numpy.ndarray\n  131          3-by-3 rotation matrix.\n  132      R2 : numpy.ndarray\n  133          3-by-3 rotation matrix.\n  134  \n  135      Returns\n  136      -------\n  137      d : float or numpy.ndarray\n  138          Chordal distance between matrices.\n  139  \n  140      Examples\n  141      --------\n  142      >>> import ahrs\n  143      >>> R1 = ahrs.DCM(rpy=[0.0, 0.0, 0.0])\n  144      >>> R2 = ahrs.DCM(rpy=[90.0, 90.0, 90.0])\n  145      >>> ahrs.utils.chordal(R1, R2)\n  146      2.0\n  147      >>> R1 = ahrs.DCM(rpy=[10.0, -20.0, 30.0])\n  148      >>> R2 = ahrs.DCM(rpy=[-10.0, 20.0, -30.0])\n  149      >>> ahrs.utils.chordal(R1, R2)\n  150      1.6916338074634352\n  151  \n  152      \"\"\"\n  153      _rotations_guard_clauses(R1, R2)\n  154      R1, R2 = np.copy(R1), np.copy(R2)\n  155      if R1.ndim < 3:\n  156          return np.linalg.norm(R1-R2, 'fro')\n  157      return np.array([np.linalg.norm(r1-r2, 'fro') for r1, r2 in zip(R1, R2)])\n  158  \n  159  def identity_deviation(R1: np.ndarray, R2: np.ndarray) -> float:\n  160      \"\"\"\n  161      Deviation from Identity Matrix as defined in [Huynh]_:\n  162  \n  163      .. math::\n  164          d(\\\\mathbf{R}_1, \\\\mathbf{R}_2) = \\\\|\\\\mathbf{I}-\\\\mathbf{R}_1\\\\mathbf{R}_2^T\\\\|_F\n  165  \n  166      where :math:`\\\\|\\\\mathbf{X}\\\\|_F` represents the Frobenius norm of the\n  167      matrix :math:`\\\\mathbf{X}`.\n  168  \n  169      The error lies within: [0, :math:`2\\\\sqrt{3}`]\n  170  \n  171      Parameters\n  172      ----------\n  173      R1 : numpy.ndarray\n  174          3-by-3 rotation matrix.\n  175      R2 : numpy.ndarray\n  176          3-by-3 rotation matrix.\n  177  \n  178      Returns\n  179      -------\n  180      d : float\n  181          Deviation from identity matrix.\n  182  \n  183      Examples\n  184      --------\n  185      >>> import ahrs\n  186      >>> R1 = ahrs.DCM(rpy=[0.0, 0.0, 0.0])\n  187      >>> R2 = ahrs.DCM(rpy=[90.0, 90.0, 90.0])\n  188      >>> ahrs.utils.identity_deviation(R1, R2)\n  189      2.0\n  190      >>> R1 = ahrs.DCM(rpy=[10.0, -20.0, 30.0])\n  191      >>> R2 = ahrs.DCM(rpy=[-10.0, 20.0, -30.0])\n  192      >>> ahrs.utils.identity_deviation(R1, R2)\n  193      1.6916338074634352\n  194  \n  195      \"\"\"\n  196      _rotations_guard_clauses(R1, R2)\n  197      R1, R2 = np.copy(R1), np.copy(R2)\n  198      return np.linalg.norm(np.eye(3)-R1@R2.T, 'fro')\n  199  \n  200  def angular_distance(R1: np.ndarray, R2: np.ndarray) -> float:\n  201      \"\"\"\n  202      Angular distance between two rotations :math:`\\\\mathbf{R}_1` and\n  203      :math:`\\\\mathbf{R}_2` in SO(3), as defined in [Hartley]_:\n  204  \n  205      .. math::\n  206          d(\\\\mathbf{R}_1, \\\\mathbf{R}_2) = \\\\|\\\\log(\\\\mathbf{R}_1\\\\mathbf{R}_2^T)\\\\|\n  207  \n  208      where :math:`\\\\|\\\\mathbf{x}\\\\|` represents the usual euclidean norm of the\n  209      vector :math:`\\\\mathbf{x}`.\n  210  \n  211      Parameters\n  212      ----------\n  213      R1 : numpy.ndarray\n  214          3-by-3 rotation matrix.\n  215      R2 : numpy.ndarray\n  216          3-by-3 rotation matrix.\n  217  \n  218      Returns\n  219      -------\n  220      d : float\n  221          Angular distance between rotation matrices\n  222  \n  223      Examples\n  224      --------\n  225      >>> import ahrs\n  226      >>> R1 = ahrs.DCM(rpy=[0.0, 0.0, 0.0])\n  227      >>> R2 = ahrs.DCM(rpy=[90.0, 90.0, 90.0])\n  228      >>> ahrs.utils.angular_distance(R1, R2)\n  229      1.5707963267948966\n  230      >>> R1 = ahrs.DCM(rpy=[10.0, -20.0, 30.0])\n  231      >>> R2 = ahrs.DCM(rpy=[-10.0, 20.0, -30.0])\n  232      >>> ahrs.utils.angular_distance(R1, R2)\n  233      1.282213683073497\n  234  \n  235      \"\"\"\n  236      _rotations_guard_clauses(R1, R2)\n  237      R1, R2 = np.copy(R1), np.copy(R2)\n  238      R1R2T = DCM(R1@R2.T)\n  239      return np.linalg.norm(R1R2T.log)\n  240  \n  241  def qdist(q1: np.ndarray, q2: np.ndarray) -> float:\n  242      \"\"\"\n  243      Euclidean distance between two unit quaternions as defined in [Huynh]_ and\n  244      [Hartley]_:\n  245  \n  246      .. math::\n  247          d(\\\\mathbf{q}_1, \\\\mathbf{q}_2) = \\\\mathrm{min} \\\\{ \\\\|\\\\mathbf{q}_1-\\\\mathbf{q}_2\\\\|, \\\\|\\\\mathbf{q}_1-\\\\mathbf{q}_2\\\\|\\\\}\n  248  \n  249      The error lies within [0, :math:`\\\\sqrt{2}`]\n  250  \n  251      Parameters\n  252      ----------\n  253      q1 : numpy.ndarray\n  254          First quaternion, or set of quaternions, to compare.\n  255      q2 : numpy.ndarray\n  256          Second quaternion, or set of quaternions, to compare.\n  257  \n  258      Returns\n  259      -------\n  260      d : float\n  261          Euclidean distance between given unit quaternions.\n  262  \n  263      Examples\n  264      --------\n  265      >>> q1 = ahrs.Quaternion(random=True)\n  266      >>> q1.view()\n  267      Quaternion([ 0.94185064,  0.04451339, -0.00622856,  0.33301221])\n  268      >>> q2 = ahrs.Quaternion(random=True)\n  269      >>> q2.view()\n  270      Quaternion([-0.51041283, -0.38336653,  0.76929238, -0.0264211 ])\n  271      >>> ahrs.utils.qdist(q1, q2)\n  272      0.9885466801358284\n  273      >>> ahrs.utils.qdist(q1, -q1)\n  274      0.0\n  275      \"\"\"\n  276      _quaternions_guard_clauses(q1, q2)\n  277      q1, q2 = np.copy(q1), np.copy(q2)\n  278      if q1.ndim == 1:\n  279          q1 /= np.linalg.norm(q1)\n  280          q2 /= np.linalg.norm(q2)\n  281          if np.allclose(q1, q2) or np.allclose(-q1, q2):\n  282              return 0.0\n  283          return min(np.linalg.norm(q1-q2), np.linalg.norm(q1+q2))\n  284      q1 /= np.linalg.norm(q1, axis=1)[:, None]\n  285      q2 /= np.linalg.norm(q2, axis=1)[:, None]\n  286      return np.r_[[np.linalg.norm(q1-q2, axis=1)], [np.linalg.norm(q1+q2, axis=1)]].min(axis=0)\n  287  \n  288  def qeip(q1: np.ndarray, q2: np.ndarray) -> float:\n  289      \"\"\"\n  290      Euclidean distance of inner products as defined in [Huynh]_ and [Kuffner]_:\n  291  \n  292      .. math::\n  293          d(\\\\mathbf{q}_1, \\\\mathbf{q}_2) = 1 - |\\\\mathbf{q}_1\\\\cdot\\\\mathbf{q}_2|\n  294  \n  295      The error lies within: [0, 1]\n  296  \n  297      Parameters\n  298      ----------\n  299      q1 : numpy.ndarray\n  300          First quaternion, or set of quaternions, to compare.\n  301      q2 : numpy.ndarray\n  302          Second quaternion, or set of quaternions, to compare.\n  303  \n  304      Returns\n  305      -------\n  306      d : float\n  307          Euclidean distance of inner products between given unit quaternions.\n  308  \n  309      Examples\n  310      --------\n  311      >>> q1 = ahrs.Quaternion(random=True)\n  312      >>> q1.view()\n  313      Quaternion([ 0.94185064,  0.04451339, -0.00622856,  0.33301221])\n  314      >>> q2 = ahrs.Quaternion(random=True)\n  315      >>> q2.view()\n  316      Quaternion([-0.51041283, -0.38336653,  0.76929238, -0.0264211 ])\n  317      >>> ahrs.utils.qeip(q1, q2)\n  318      0.48861226940378377\n  319      >>> ahrs.utils.qeip(q1, -q1)\n  320      0.0\n  321      \"\"\"\n  322      _quaternions_guard_clauses(q1, q2)\n  323      q1, q2 = np.copy(q1), np.copy(q2)\n  324      if q1.ndim == 1:\n  325          q1 /= np.linalg.norm(q1)\n  326          q2 /= np.linalg.norm(q2)\n  327          if np.allclose(q1, q2) or np.allclose(-q1, q2):\n  328              return 0.0\n  329          return 1.0-abs(q1@q2)\n  330      q1 /= np.linalg.norm(q1, axis=1)[:, None]\n  331      q2 /= np.linalg.norm(q2, axis=1)[:, None]\n  332      return 1.0-abs(np.nansum(q1*q2, axis=1))\n  333  \n  334  def qcip(q1: np.ndarray, q2: np.ndarray) -> float:\n  335      \"\"\"\n  336      Cosine of inner products as defined in [Huynh]_:\n  337  \n  338      .. math::\n  339          d(\\\\mathbf{q}_1, \\\\mathbf{q}_2) = \\\\arccos(|\\\\mathbf{q}_1\\\\cdot\\\\mathbf{q}_2|)\n  340  \n  341      The error lies within: [0, :math:`\\\\frac{\\\\pi}{2}`]\n  342  \n  343      Parameters\n  344      ----------\n  345      q1 : numpy.ndarray\n  346          First quaternion, or set of quaternions, to compare.\n  347      q2 : numpy.ndarray\n  348          Second quaternion, or set of quaternions, to compare.\n  349  \n  350      Returns\n  351      -------\n  352      d : float\n  353          Cosine of inner products of quaternions.\n  354  \n  355      Examples\n  356      --------\n  357      >>> q1 = ahrs.Quaternion(random=True)\n  358      >>> q1.view()\n  359      Quaternion([ 0.94185064,  0.04451339, -0.00622856,  0.33301221])\n  360      >>> q2 = ahrs.Quaternion(random=True)\n  361      >>> q2.view()\n  362      Quaternion([-0.51041283, -0.38336653,  0.76929238, -0.0264211 ])\n  363      >>> ahrs.utils.qcip(q1, q2)\n  364      1.0339974504196667\n  365      >>> ahrs.utils.qcip(q1, -q1)\n  366      0.0\n  367      \"\"\"\n  368      _quaternions_guard_clauses(q1, q2)\n  369      q1, q2 = np.copy(q1), np.copy(q2)\n  370      if q1.ndim == 1:\n  371          q1 /= np.linalg.norm(q1)\n  372          q2 /= np.linalg.norm(q2)\n  373          if np.allclose(q1, q2) or np.allclose(-q1, q2):\n  374              return 0.0\n  375          return np.arccos(abs(q1@q2))\n  376      q1 /= np.linalg.norm(q1, axis=1)[:, None]\n  377      q2 /= np.linalg.norm(q2, axis=1)[:, None]\n  378      return np.arccos(abs(np.nansum(q1*q2, axis=1)))\n  379  \n  380  def qad(q1: np.ndarray, q2: np.ndarray) -> float:\n  381      \"\"\"\n  382      Quaternion Angle Difference as defined in [Thibaud]_:\n  383  \n  384      .. math::\n  385  \n  386          d(\\\\mathbf{q}_1, \\\\mathbf{q}_2) = \\\\arccos(2\\\\langle\\\\mathbf{q}_1,\\\\mathbf{q}_2\\\\rangle^2-1)\n  387  \n  388      The error lies within: [0, :math:`\\\\pi`]\n  389  \n  390      Parameters\n  391      ----------\n  392      q1 : numpy.ndarray\n  393          First quaternion, or set of quaternions, to compare.\n  394      q2 : numpy.ndarray\n  395          Second quaternion, or set of quaternions, to compare.\n  396  \n  397      Returns\n  398      -------\n  399      d : float\n  400          Angle difference between given unit quaternions.\n  401  \n  402      Examples\n  403      --------\n  404      >>> q1 = ahrs.Quaternion(random=True)\n  405      >>> q1.view()\n  406      Quaternion([ 0.94185064,  0.04451339, -0.00622856,  0.33301221])\n  407      >>> q2 = ahrs.Quaternion(random=True)\n  408      >>> q2.view()\n  409      Quaternion([-0.51041283, -0.38336653,  0.76929238, -0.0264211 ])\n  410      >>> ahrs.utils.qad(q1, q2)\n  411      2.0679949008393335\n  412      >>> ahrs.utils.qad(q1, -q1)\n  413      0.0\n  414  \n  415      References\n  416      ----------\n  417      .. [Thibaud] Thibaud Michel, Pierre Genev\u00e8s, Hassen Fourati, Nabil Laya\u00efda.\n  418        On Attitude Estimation with Smartphones. IEEE International Conference on\n  419        Pervasive Computing and Communications, Mar 2017, Kona, United States.\n  420        \u27e8hal-01376745v2\u27e9\n  421      \"\"\"\n  422      _quaternions_guard_clauses(q1, q2)\n  423      q1, q2 = np.copy(q1), np.copy(q2)\n  424      if q1.ndim == 1:\n  425          q1 /= np.linalg.norm(q1)\n  426          q2 /= np.linalg.norm(q2)\n  427          if np.allclose(q1, q2) or np.allclose(-q1, q2):\n  428              return 0.0\n  429          return np.arccos(2.0*(q1@q2)**2-1.0)\n  430      q1 /= np.linalg.norm(q1, axis=1)[:, None]\n  431      q2 /= np.linalg.norm(q2, axis=1)[:, None]\n  432      return np.arccos(np.clip(2.0*np.nansum(q1*q2, axis=1)**2-1.0, -1.0, 1.0))\n  433  \n  434  def rmse(x: np.ndarray, y: np.ndarray):\n  435      \"\"\"\n  436      Root Mean Squared Error\n  437  \n  438      It is computed as:\n  439  \n  440      .. math::\n  441  \n  442          d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{\\\\frac{1}{N}\\\\sum_{i=1}^N (x_i-y_i)^2}\n  443  \n  444      where :math:`N` is the number of elements in :math:`\\\\mathbf{x}` and\n  445      :math:`\\\\mathbf{y}`.\n  446  \n  447      If :math:`\\\\mathbf{x}` and :math:`\\\\mathbf{y}` are :math:`M \\\\times N`\n  448      matrices, then the RMSE is computed for each row, yielding a vector of\n  449      length :math:`M`.\n  450  \n  451      Parameters\n  452      ----------\n  453      x : numpy.ndarray\n  454          First set of values to compare.\n  455      y : numpy.ndarray\n  456          Second set of values to compare.\n  457  \n  458      Returns\n  459      -------\n  460      d : float\n  461          Root mean squared error between given values.\n  462      \"\"\"\n  463      x, y = np.copy(x), np.copy(y)\n  464      if x.ndim > 1:\n  465          return np.sqrt(np.nanmean((x-y)**2, axis=1))\n  466      return np.sqrt(np.nanmean((x-y)**2))\n  467  \n  468  def rmse_matrices(A: np.ndarray, B: np.ndarray, element_wise: bool = False) -> np.ndarray:\n  469      \"\"\"\n  470      Root Mean Square Error between two arrays (matrices)\n  471  \n  472      Parameters\n  473      ----------\n  474      A : np.ndarray\n  475          First M-by-N matrix or array of k M-by-N matrices.\n  476      B : np.ndarray\n  477          Second M-by-N matrix or array of k M-by-N matrices.\n  478      element_wise : bool, default: False\n  479          If True, calculate RMSE element-wise, and return an M-by-N array of\n  480          RMSEs.\n  481  \n  482      Returns\n  483      -------\n  484      rmse : float or np.ndarray\n  485          Root Mean Square Error between the two matrices, or array of k RMSEs\n  486          between the two arrays of matrices.\n  487  \n  488      Raises\n  489      ------\n  490      ValueError\n  491          If the comparing arrays do not have the same shape.\n  492  \n  493      Notes\n  494      -----\n  495      If the input arrays are 2-dimensional matrices, the RMSE is calculated as:\n  496  \n  497      .. math::\n  498          RMSE = \\\\sqrt{\\\\frac{1}{MN}\\\\sum_{i=1}^{M}\\\\sum_{j=1}^{N}(A_{ij} - B_{ij})^2}\n  499  \n  500      If the input arrays are arrays of 2-dimensional matrices (3-dimensional\n  501      array), the RMSE is calculated as:\n  502  \n  503      .. math::\n  504          RMSE = \\\\sqrt{\\\\frac{1}{k}\\\\sum_{l=1}^{k}\\\\frac{1}{MN}\\\\sum_{i=1}^{M}\\\\sum_{j=1}^{N}(A_{ij}^{(l)} - B_{ij}^{(l)})^2}\n  505  \n  506      where :math:`k` is the number of matrices in the arrays.\n  507  \n  508      If the option ``element_wise`` is set to ``True``, the RMSE is calculated\n  509      element-wise, and an M-by-N array of RMSEs is returned. The following calls\n  510      are equivalent:\n  511  \n  512      .. code-block:: python\n  513  \n  514          rmse = rmse_matrices(A, B, element_wise=True)\n  515          rmse = np.sqrt(np.nanmean((A-B)**2, axis=0))\n  516  \n  517      If the inputs are arrays of matrices (3-dimensional arrays), its call is\n  518      also equivalent to:\n  519  \n  520      .. code-block:: python\n  521  \n  522          rmse = np.zeros_like(A[0])\n  523          for i in range(A.shape[1]):\n  524              for j in range(A.shape[2]):\n  525                  rmse[i, j] = np.sqrt(np.nanmean((A[:, i, j]-B[:, i, j])**2))\n  526  \n  527      If the inputs are 2-dimensional matrices, th\n... [truncated; read a smaller range]",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-fc98cb5d-6fa1-4622-bea2-22b82439cc71",
+     "content": "[exit 0]\neb0b571 harness: tests for milestone 28\nb04ca11 merge agents/e24_r.2\n92c8af1 merge agents/e24_r.1\nc7b7e27 merge agents/e24_r.2.1\nc223583 e24:r.2.1: bash\n---\n# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n### Added\n- Support for epoch `'1984'` in `ahrs.utils.international_gravity`.\n- Added `ahrs.common.frames.aer2enu` and `ahrs.common.frames.enu2aer` spherical to ENU conversions (and back).\n\n### Changed\n- The default epoch's reference value of `ahrs.utils.international_gravity` was aligned with the updated reference suite.\n- `ahrs.common.frames.enu2ecef` now performs the ENU to ECEF coordinate conversion with signature `(e, n, u, lat0, lon0, h0)` (inverse of `ecef2enu`), replacing the previous rotation-matrix form.\n\n## [0.4.0] - 2024-06-18\n### Added\n- Added pyproject.toml file to replace the deprecated setup.py\n- Added __version__ to main package __init__.py file\n\n### Changed\n- Moved from the setuptools to hatchling build backend\n- Docutils version will now be installed by Sphinx\n- Changed the docs/conf.py to get its version from the package import \n- Updated documentation for the new hatch workflow\n\n### Removed\n- Removed old requirements.txt\n- Removed requirements.txt from docs\n- Removed tools folder for version management. Check pyproject.toml\n\n## [0.3.1] - 2021-09-29\n### Added\n- Error raise if geomagnetic field is invalid in class `EKF`.\n- New method `Omega` in class `AQUA` to simplify the product between angular rate and quaternion.\n- New method `rotate_by` in class `QuaternionArray`.\n- More Acronyms in page `Nomeclature` of documentation.\n- Individual pages for each method and attribute of classes `Quaternion` and `DCM` into documentation.\n- Merge pull request of basic automation tests.\n\n### Changed\n- Fix undefined matrix `R` in method `update` of class `EKF`.\n- Fix shape of converted points in function `ned2enu`.\n- Fix parameters in function `rec2geo` of submodule `frames`.\n- Fix method `from_quaternion` of class `DCM`.\n- Fix Munich height (in km) in global constants.\n- Improve detection of empty arrays when building `TRIAD` object.\n- Improve description of estimator `AQUA` in its docstring.\n- Improve imports in submodules `frames` and `dcm`.\n- Improve style and descriptions in docstrings of functions in submodule `orientation`.\n- Method `init_q` is now synonym of the more convenient method `estimate` in class `AQUA`.\n- Parameter `as_quaternion` in method `estimate` of class `TRIAD` renamed to `representation`, and its value is now of type `str`.\n- Versioning is defined using f-strings.\n\n### Removed\n- Redundant normalization of magnetic measurement vector in class `FQA`.\n\n## [0.3.0] - 2021-02-03\n### Added\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me read the test file for metrics.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_a60b77380ecf7635",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && grep -n \"euclidean\" tests/test_metrics.py | head -50"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_1_44a0eeb905adf640",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && grep -n \"class AngularRate\" -A 60 ahrs/filters/angular.py | head -120"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_a60b77380ecf7635",
+     "content": "[exit 0]\n8:        self.assertEqual(ahrs.utils.euclidean(np.zeros(3), np.zeros(3)), 0.0)\n9:        self.assertEqual(ahrs.utils.euclidean(np.zeros(3), np.ones(3)), np.sqrt(3))\n10:        self.assertEqual(ahrs.utils.euclidean(np.ones(3), -np.ones(3)), 2.0*np.sqrt(3))\n11:        self.assertEqual(ahrs.utils.euclidean(np.array([1, 2, 3]), np.array([4, 5, 6])), 5.196152422706632)\n12:        self.assertGreaterEqual(ahrs.utils.euclidean(np.random.random(3)-0.5, np.random.random(3)-0.5), 0.0)\n15:        self.assertRaises(ValueError, ahrs.utils.euclidean, np.zeros(3), np.zeros(2))\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_1_44a0eeb905adf640",
+     "content": "[exit 0]\n413:class AngularRate:\n414-    \"\"\"\n415-    Quaternion update by integrating measured angular velocities.\n416-\n417-    All estimated quaternions are stored in the attribute ``Q`` as a\n418-    :class:`numpy.ndarray` of shape *(N, 4)*, where *N* is the number of\n419-    estimated attitudes. The first row is the initial attitude, and the last\n420-    row is the final attitude.\n421-\n422-    Parameters\n423-    ----------\n424-    gyr : numpy.ndarray, default: None\n425-        N-by-3 array with measurements of angular velocity in rad/s.\n426-    q0 : numpy.ndarray\n427-        Initial orientation, as a versor (normalized quaternion).\n428-    frequency : float, default: 100.0\n429-        Sampling frequency in Herz.\n430-    Dt : float, default: 0.01\n431-        Sampling step in seconds. Inverse of sampling frequency. Not required\n432-        if ``frequency`` value is given.\n433-    method : str, default: ``'closed'``\n434-        Estimation method used to compute the quaternions ``Q``. Options are:\n435-        ``'series'``, ``'closed'``, or ``'integration'``. The option\n436-        ``'integration'`` is a simple numerical integration of the angular\n437-        velocity as roll-pitch-yaw angles.\n438-    order : int\n439-        Truncation order, if method ``'series'`` is used.\n440-    representation : str, default: ``'quaternion'``\n441-        Attitude representation. Options are ``'quaternion'``, ``'angles'`` or\n442-        ``'rotmat'``.\n443-\n444-    Attributes\n445-    ----------\n446-    Q : numpy.ndarray\n447-        Estimated quaternions, of shape ``(N, 4)``.\n448-    W : numpy.ndarray\n449-        Unwrapped integrated angular positions, in rad, of shape ``(N, 3)``.\n450-        It is available whenever ``gyr`` was given, independent of ``method``.\n451-\n452-    Examples\n453-    --------\n454-    >>> gyro_data.shape             # NumPy arrays with gyroscope data in rad/s\n455-    (1000, 3)\n456-    >>> from ahrs.filters import AngularRate\n457-    >>> angular_rate = AngularRate(gyr=gyro_data)\n458-    >>> angular_rate.Q\n459-    array([[ 1.00000000e+00,  0.00000000e+00,  0.00000000e+00,  0.00000000e+00],\n460-           [ 9.99999993e-01,  2.36511228e-06, -1.12991334e-04,  4.28771947e-05],\n461-           [ 9.99999967e-01,  1.77775173e-05, -2.43529706e-04,  8.33144162e-05],\n462-           ...,\n463-           [-0.92576208, -0.23633121,  0.19738534, -0.2194337 ],\n464-           [-0.92547793, -0.23388968,  0.19889139, -0.22187479],\n465-           [-0.92504595, -0.23174096,  0.20086376, -0.22414251]])\n466-    >>> angular_rate.Q.shape        # Estimated attitudes as Quaternions\n467-    (1000, 4)\n468-\n469-    The estimation of each attitude is built upon the previous attitude. This\n470-    estimator sets the initial attitude equal to the unit quaternion\n471-    ``[1.0, 0.0, 0.0, 0.0]`` by default, because we cannot obtain the first\n472-    orientation with gyroscopes only.\n473-\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me implement the changes. First, add `_wrap_angles` helper near the other private helpers at the top. Then change `euclidean`.\n\nLet me check whether angular.py already has Q/W/R (parallel agent may not have done it yet). Let me check.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_d537b58b9223ba35",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && grep -n \"self.Q\\|self.W\\|self.R\\|def _integrated_angles\\|to_angles\\|to_DCM\" ahrs/filters/angular.py | head -40"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_d537b58b9223ba35",
+     "content": "[exit 0]\n391:def _integrated_angles(gyr, dt) -> np.ndarray:\n516:            self.W = _integrated_angles(self.gyr, self.Dt)\n517:            self.Q = self._compute_all()\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "So angular.py currently doesn't have Q as angles / R. Actually line 517 sets self.Q = self._compute_all(). Let me check whether Q exists. That means the parallel change isn't present yet (W = integrated angles, no R). So in the verification the ar.Q exists (quaternions), and `to_angles()` on ar.Q would give... well `ahrs.QuaternionArray(ar.Q).to_angles()` - ar.Q is quaternions, so to_angles works. Wait the verification does `W=ahrs.QuaternionArray(ar.Q).to_angles()`. If ar.Q = quaternions, then to_angles gives angles. So that works even without the parallel change? Hmm, but the parallel change makes W=angles and R=matrices. Here ar.Q is quaternions. So the verification works either way. Good.\n\nLet me implement.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Now implementing the metrics changes:",
+     "type": "text"
+    },
+    {
+     "id": "call_0_a0fbb8a91f9d66df",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "def _rotations_guard_clauses(R1: Union[list, np.ndarray], R2: Union[list, np.ndarray]) -> None:",
+      "new_str": "def _wrap_angles(angles):\n    \"\"\"Wrap angles into the interval [-pi, pi].\"\"\"\n    return (angles + np.pi) % (2.0 * np.pi) - np.pi\n\ndef _rotations_guard_clauses(R1: Union[list, np.ndarray], R2: Union[list, np.ndarray]) -> None:"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_a0fbb8a91f9d66df",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "call_0_59fccaa46eb1ee55",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "    Accepts the same parameters as the function ``numpy.linalg.norm()``.\n\n    This metric gives values in the range [0, :math:`\\\\pi\\\\sqrt{3}`]\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n    mode : str\n        Mode of distance computation.\n\n    Return\n    ------\n    d : float\n        Distance or difference between arrays.",
+      "new_str": "    Accepts the same parameters as the function ``numpy.linalg.norm()``.\n\n    The metric is angular-aware when comparing stacked (trajectory) inputs.\n    For an N-by-3 array of angles, component differences are wrapped into the\n    interval :math:`[-\\\\pi, \\\\pi]` and the distance is returned per sample,\n    yielding an array of shape *(N,)* whose values lie within\n    [0, :math:`\\\\pi\\\\sqrt{3}`], matching the aggregation of :func:`chordal` and\n    :func:`qad`. A single 1-D vector is compared as a plain Euclidean distance\n    (no wrapping), returning a scalar. If the keyword argument ``axis`` is\n    given, it is forwarded unchanged to ``numpy.linalg.norm`` and no wrapping\n    is applied.\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n    mode : str\n        Mode of distance computation.\n\n    Return\n    ------\n    d : float or numpy.ndarray\n        Distance or difference between arrays. For stacked inputs without an\n        explicit ``axis``, the distance per sample, of shape *(N,)*."
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_59fccaa46eb1ee55",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now update the Examples narrative. The existing example:\n\n```\n>>> euclidean(angles, noisy)\n2.585672169476804\n>>> euclidean(angles, noisy, axis=0)\narray([1.36319772, 1.78554071, 1.28032688])\n>>> euclidean(angles, noisy, axis=1)     # distance per sample\narray([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n```\n\nNow with new behavior, `euclidean(angles, noisy)` returns per-sample distances (shape (N,)), and `axis=1` also returns per-sample distances. Let me update the example to be coherent. I'll make `euclidean(angles, noisy)` show per-sample distances, and axis=1 as equivalent. Let me compute the actual value for the example so it's coherent... but random values won't be reproducible. Let's just present the narrative similar to chordal. I'll write the example to show a 5-sample output array.\n\nActually, since random, exact values can't be pinned. But the design says keep example coherent. Let me rewrite:\n\n```\n>>> euclidean(angles, noisy)             # distance per sample\narray([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n>>> euclidean(angles, noisy, axis=1)     # same as above\narray([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n>>> euclidean(angles, noisy, axis=0)\narray([1.36319772, 1.78554071, 1.28032688])\n```\n\nAnd maybe add a 1-D example showing scalar. Let's also show 1-D vector comparison. Keep it modest.\n\nLet me edit.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_25fba83d3b150a01",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "    >>> euclidean(angles, noisy)\n    2.585672169476804\n    >>> euclidean(angles, noisy, axis=0)\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(angles, noisy, axis=1)     # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n\n    \"\"\"",
+      "new_str": "    >>> euclidean(angles, noisy)             # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n    >>> euclidean(angles, noisy, axis=1)     # same as above, no wrapping\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n    >>> euclidean(angles, noisy, axis=0)\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([1.0, 2.0, 3.0]), np.array([4.0, 5.0, 6.0]))\n    5.196152422706632\n\n    \"\"\""
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_25fba83d3b150a01",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "call_0_ae79a01ea9096f94",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    return np.linalg.norm(x-y, **kwargs)",
+      "new_str": "    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    if 'axis' in kwargs:\n        return np.linalg.norm(x-y, **kwargs)\n    if x.ndim > 1:\n        return np.linalg.norm(_wrap_angles(x-y), axis=-1)\n    return np.linalg.norm(x-y, **kwargs)"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_ae79a01ea9096f94",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Now update CHANGELOG.md:",
+     "type": "text"
+    },
+    {
+     "id": "call_0_417ef18625474419",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "CHANGELOG.md",
+      "old_str": "### Changed\n- The default epoch's reference value of `ahrs.utils.international_gravity` was aligned with the updated reference suite.",
+      "new_str": "### Changed\n- The default epoch's reference value of `ahrs.utils.international_gravity` was aligned with the updated reference suite.\n- `ahrs.utils.metrics.euclidean` is now angular-aware: for stacked inputs it wraps component differences into `[-pi, pi]` and returns the distance per sample (shape `(N,)`), while 1-D vectors and explicit `axis` calls keep the plain Euclidean norm.\n- `ahrs.filters.AngularRate` now exposes `W` as the Euler angles and `R` as the rotation matrices derived from the estimated quaternions `Q`."
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_417ef18625474419",
+     "content": "Edited CHANGELOG.md",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "call_0_6ab252935a73c55e",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && PYTHONPATH=src:. python -m pytest tests/test_metrics.py -q 2>&1 | tail -5"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_1_1bc4632fdb65c285",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && PYTHONPATH=src:. python -c \"\nimport numpy as np, ahrs\nprint('1-D pinned:', ahrs.utils.metrics.euclidean(np.array([1,2,3]), np.array([4,5,6])))\nS=ahrs.Sensors(num_samples=1000, in_degrees=False)\ngyr=np.copy(S.gyroscopes)\nref=ahrs.QuaternionArray(S.quaternions).to_angles()\nar=ahrs.filters.AngularRate(gyr=gyr)\nW=ahrs.QuaternionArray(ar.Q).to_angles()\nprint('euc mean', np.nanmean(ahrs.utils.metrics.euclidean(ref, W)))\n\""
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_6ab252935a73c55e",
+     "content": "[exit 0]\n  /tmp/pilot/cell/run/wt/e26_r.3.1/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n16 passed, 1 warning in 0.52s\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_1_1bc4632fdb65c285",
+     "content": "[exit 0]\n1-D pinned: 5.196152422706632\neuc mean 0.18353168650644452\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Both pass. Let me also run the full test suite quickly to check nothing else broke. Actually the instructions say run the metrics test. But let's also run the full tests to be safe, especially test_angular.\n\nNote: euclidean is used elsewhere; changing behavior for stacked inputs might break other tests. Let me run the full suite.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_1d418ff5b43c17ed",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -15"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_1d418ff5b43c17ed",
+     "content": "[exit 0]\n                             \"{!r}\".format(__name__, attr))\nE       AttributeError: module 'numpy' has no attribute 'math'. Did you mean: 'emath'?\n\n/usr/local/lib/python3.10/site-packages/numpy/__init__.py:414: AttributeError\n=============================== warnings summary ===============================\nahrs/filters/flae.py:2\n  /tmp/pilot/cell/run/wt/e26_r.3.1/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/test_estimators.py::TestAngular::test_estimation - AssertionErro...\nFAILED tests/test_estimators.py::TestAngular::test_estimation_method_closed\nFAILED tests/test_estimators.py::TestAngular::test_estimation_method_series\n3 failed, 242 passed, 1 warning in 4.25s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "3 failures in test_estimators AngularRate tests \u2014 these depend on the parallel change (W/R as angles/matrices and the numpy.math issue). Let me check what's failing exactly to verify it's not caused by me.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_272a6370206d96f4",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && PYTHONPATH=src:. python -m pytest tests/test_estimators.py::TestAngular -q 2>&1 | grep -E \"Error|assert|numpy|W|R|Q\" | head -40"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_272a6370206d96f4",
+     "content": "[exit 0]\n=================================== FAILURES ===================================\n        orientation = ahrs.QuaternionArray(ahrs.filters.AngularRate(gyr=self.gyroscopes).Q)\n        self.assertLess(np.nanmean(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS, orientation)), THRESHOLD)\n        orientation = ahrs.filters.AngularRate(gyr=self.gyroscopes, representation='angles').W\n>       self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\nE       AssertionError: np.float64(2.3679942184237146) not less than 0.5\ntests/test_estimators.py:1268: AssertionError\n        orientation = ahrs.QuaternionArray(ahrs.filters.AngularRate(gyr=self.gyroscopes, method='closed', representation='quaternion').Q)\n        self.assertLess(np.nanmean(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS, orientation)), THRESHOLD)\n        orientation = ahrs.filters.AngularRate(gyr=self.gyroscopes, method='closed', representation='angles').W\n>       self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\nE       AssertionError: np.float64(2.3679942184237146) not less than 0.5\ntests/test_estimators.py:1276: AssertionError\n>       orientation = ahrs.QuaternionArray(ahrs.filters.AngularRate(gyr=self.gyroscopes, method='series', representation='quaternion').Q)\n    self.Q = self._compute_all()\n    Q[t] = self.update(Q[t-1], self.gyr[t], method=self.method, order=self.order)\n        # Warn for expired attributes\n            import numpy.linalg as linalg\n            import numpy.fft as fft\n            import numpy.dtypes as dtypes\n            import numpy.random as random\n            import numpy.polynomial as polynomial\n            import numpy.ma as ma\n            import numpy.ctypeslib as ctypeslib\n            import numpy.exceptions as exceptions\n            import numpy.testing as testing\n            import numpy.matlib as matlib\n            import numpy.f2py as f2py\n            import numpy.typing as typing\n            import numpy.rec as rec\n            import numpy.char as char\n            raise AttributeError(\"`numpy.array_api` is not available from \"\n                                 \"numpy 2.0 onwards\", name=None)\n            import numpy.core as core\n            import numpy.strings as strings\n            if 'distutils' in __numpy_submodules__:\n                import numpy.distutils as distutils\n                raise AttributeError(\"`numpy.distutils` is not available from \"\n            # the AttributeError\n                \"corresponding NumPy scalar.\", FutureWarning, stacklevel=2)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "These failures are due to the parallel AngularRate change not yet present (W is integrated angles, not the derived Euler angles) and the series one due to numpy.math. Not caused by my change. The test_metrics passes all. \n\nThe verification instruction says report pytest summary for test_metrics.py (all pass) and the numbers. Good.\n\nLet me double-check my full diff.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_b14447f2c32c10f4",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && git diff"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_b14447f2c32c10f4",
+     "content": "[exit 0]\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Hmm, git diff shows nothing? Maybe changes are in a different location \u2014 maybe the repo root is elsewhere or files are not tracked? Let me check git status.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_fc4dcac6e452be1",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && git status && pwd && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_fc4dcac6e452be1",
+     "content": "[exit 0]\nOn branch agents/e26_r.3.1\nnothing to commit, working tree clean\n/tmp/pilot/cell/run/wt/e26_r.3.1\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "\"nothing to commit\"?? But I just edited files and tests pass. Perhaps the working copy is a symlink or there's a mount, and git considers it clean because... Wait, maybe the files were already at that state and my edits matched? No, I edited _wrap_angles into the file, but earlier grep showed line 66 euclidean with no helper. Let me re-verify the file content now.\n\nActually wait \u2014 maybe git diff shows nothing because the harness committed the changes? Or maybe the working tree is a separate checkout where .git is elsewhere. Let me check.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_3ae55758e94aa1e0",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e26_r.3.1 && sed -n '20,30p' ahrs/utils/metrics.py && echo \"---\" && grep -n \"angular-aware\" CHANGELOG.md && echo \"--- git info ---\" && git rev-parse --show-toplevel && git log --oneline -3"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_3ae55758e94aa1e0",
+     "content": "[exit 0]\n\ndef _wrap_angles(angles):\n    \"\"\"Wrap angles into the interval [-pi, pi].\"\"\"\n    return (angles + np.pi) % (2.0 * np.pi) - np.pi\n\ndef _rotations_guard_clauses(R1: Union[list, np.ndarray], R2: Union[list, np.ndarray]) -> None:\n    \"\"\"\n    Checks validity of rotation matrices.\n\n    Raises\n    ------\n---\n15:- `ahrs.utils.metrics.euclidean` is now angular-aware: for stacked inputs it wraps component differences into `[-pi, pi]` and returns the distance per sample (shape `(N,)`), while 1-D vectors and explicit `axis` calls keep the plain Euclidean norm.\n--- git info ---\n/tmp/pilot/cell/run/wt/e26_r.3.1\n1e56512 e26:r.3.1: edit_file\n91c8bce e26:r.3.1: edit_file\n00771a5 e26:r.3.1: edit_file\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The harness auto-commits each edit. Good. So the diff is against HEAD~3 etc. Everything is fine.\n\nLet me confirm the changes are complete. Read the euclidean function final.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0_5c89b54e4abe829e",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "start_line": 70,
+      "end_line": 140
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_5c89b54e4abe829e",
+     "content": "   70  def euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> float:\n   71      \"\"\"\n   72      Euclidean distance between two arrays as described in [Huynh]_:\n   73  \n   74      .. math::\n   75          d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n   76  \n   77      Accepts the same parameters as the function ``numpy.linalg.norm()``.\n   78  \n   79      The metric is angular-aware when comparing stacked (trajectory) inputs.\n   80      For an N-by-3 array of angles, component differences are wrapped into the\n   81      interval :math:`[-\\\\pi, \\\\pi]` and the distance is returned per sample,\n   82      yielding an array of shape *(N,)* whose values lie within\n   83      [0, :math:`\\\\pi\\\\sqrt{3}`], matching the aggregation of :func:`chordal` and\n   84      :func:`qad`. A single 1-D vector is compared as a plain Euclidean distance\n   85      (no wrapping), returning a scalar. If the keyword argument ``axis`` is\n   86      given, it is forwarded unchanged to ``numpy.linalg.norm`` and no wrapping\n   87      is applied.\n   88  \n   89      Parameters\n   90      ----------\n   91      x : array\n   92          M-by-N array to compare. Usually a reference array.\n   93      y : array\n   94          M-by-N array to compare.\n   95      mode : str\n   96          Mode of distance computation.\n   97  \n   98      Return\n   99      ------\n  100      d : float or numpy.ndarray\n  101          Distance or difference between arrays. For stacked inputs without an\n  102          explicit ``axis``, the distance per sample, of shape *(N,)*.\n  103  \n  104      Examples\n  105      --------\n  106      >>> import numpy as np\n  107      >>> from ahrs.utils.metrics import euclidean\n  108      >>> num_samples = 5\n  109      >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n  110      >>> noisy = angles + np.random.randn(num_samples, 3)\n  111      >>> euclidean(angles, noisy)             # distance per sample\n  112      array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n  113      >>> euclidean(angles, noisy, axis=1)     # same as above, no wrapping\n  114      array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n  115      >>> euclidean(angles, noisy, axis=0)\n  116      array([1.36319772, 1.78554071, 1.28032688])\n  117      >>> euclidean(np.array([1.0, 2.0, 3.0]), np.array([4.0, 5.0, 6.0]))\n  118      5.196152422706632\n  119  \n  120      \"\"\"\n  121      x, y = np.copy(x), np.copy(y)\n  122      if x.shape != y.shape:\n  123          raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n  124      if 'axis' in kwargs:\n  125          return np.linalg.norm(x-y, **kwargs)\n  126      if x.ndim > 1:\n  127          return np.linalg.norm(_wrap_angles(x-y), axis=-1)\n  128      return np.linalg.norm(x-y, **kwargs)\n  129  \n  130  def chordal(R1: np.ndarray, R2: np.ndarray) -> Union[float, np.ndarray]:\n  131      \"\"\"\n  132      Chordal Distance\n  133  \n  134      The chordal distance between two rotations :math:`\\\\mathbf{R}_1` and\n  135      :math:`\\\\mathbf{R}_2` in SO(3) is the Euclidean distance between them in\n  136      the embedding space :math:`\\\\mathbb{R}^{3\\\\times 3}=\\\\mathbb{R}^9`\n  137      [Hartley]_:\n  138  \n  139      .. math::\n  140          d(\\\\mathbf{R}_1, \\\\mathbf{R}_2) = \\\\|\\\\mathbf{R}_1-\\\\mathbf{R}_2\\\\|_F",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "One thing: note the example returns per-sample for `euclidean(angles, noisy)`, but since wrapping applies, the printed values in the example came from the old `axis=1` no-wrap computation. These are illustrative random values anyway. It's fine but slight inconsistency: with wrapping the actual output would differ. The docstring examples aren't doctested presumably. Let me check if doctests run. Probably not. It's fine.\n\nActually, to be more coherent, the comment says \"same as above, no wrapping\" \u2014 but if wrapping changes values, the numbers wouldn't be identical. Since wrapping of component differences: angles ~ U(-180,180) and noisy = angles + randn, difference is small (<~4), could exceed pi rarely. Mostly same. It's fine as illustrative.\n\nEverything done. Final report.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Done. Summary:\n\n**Files changed**\n\n1. `ahrs/utils/metrics.py`\n   - Added private module-level helper `_wrap_angles(angles)` at the top (next to `_rotations_guard_clauses`), wrapping into `[-pi, pi]`.\n   - `euclidean(x, y, **kwargs)`: kept `np.copy` and the exact shape-mismatch `ValueError` message; then added three branches \u2014 explicit `'axis'` kwarg \u2192 plain `np.linalg.norm(x-y, **kwargs)` (no wrapping); `x.ndim > 1` \u2192 `np.linalg.norm(_wrap_angles(x-y), axis=-1)` (per-sample, shape `(N,)`); otherwise (1-D) \u2192 plain `np.linalg.norm(x-y, **kwargs)` (no wrapping).\n   - Rewrote the docstring to describe angular-aware per-sample behaviour with range `[0, pi*sqrt(3)]`, plain Euclidean for 1-D vectors, and `axis` forwarded unchanged; made the Examples section coherent (stacked-without-axis and `axis=1` now both show per-sample distances) and added a 1-D scalar example.\n\n2. `CHANGELOG.md`\n   - Added two bullets under `## [Unreleased]` \u2192 `### Changed`: (a) `euclidean` is now angular-aware and returns per-sample distances for stacked inputs; (b) `AngularRate` exposes `W` as Euler angles and `R` as rotation matrices derived from `Q` (documented only; `ahrs/filters/angular.py` untouched).\n\n**Verification**\n\n- `PYTHONPATH=src:. python -m pytest tests/test_metrics.py -q` \u2192 `16 passed, 1 warning in 0.52s`\n- Pinned value: `ahrs.utils.metrics.euclidean(np.array([1,2,3]), np.array([4,5,6])) == 5.196152422706632` \u2713\n- Angular trajectory check: `euc mean 0.18353168650644452` (\u22480.18). Note: the parallel `AngularRate` change (W = Euler angles / R = matrices) is **not** present in this copy \u2014 `ar.Q` here is still the estimated quaternions, so I converted them via `QuaternionArray(ar.Q).to_angles()` as instructed; the expected `W`/`R` views are not yet available.\n- Full suite: `3 failed, 242 passed`; the 3 failures are all in `tests/test_estimators.py::TestAngular` (`test_estimation`, `test_estimation_method_closed`, `test_estimation_method_series`), caused by the still-absent parallel `AngularRate` W/R change (W currently returns integrated angles, giving mean \u22482.37) and an unrelated `numpy.math` attribute error in the series path \u2014 not by the metrics change.",
+     "type": "text"
+    }
+   ]
+  }
+ ]
+}
