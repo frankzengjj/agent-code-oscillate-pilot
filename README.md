@@ -30,11 +30,17 @@ Flags can be added to any condition id, e.g. `C3+log` or `C2+sib`:
 of quota may start min(max children, q // L) children and splits the rest of its quota among them, so in
 forced mode every multi-agent condition builds exactly 7 agents at its full depth.
 
-**Matched spend** (`budget_mode=yoked`). Trees use their whole per-epoch budget while a single agent
-usually stops early, so a shared cap is not enough (in the DeepSeek pilot C3 spent about 3x C0). In yoked
-mode the workflow runs C0 first, and every other condition copies the C0 run of the same task and seed:
-each epoch of stage k gets the mean spend and turns of C0's epochs in stage k (floors: $0.005, 10 turns).
-The report shows each condition's spend relative to C0. `budget_mode=cap` keeps the old behaviour.
+**Spend: equal caps, actual spend as an outcome** (`budget_mode=cap`, the default and the study design).
+Every condition gets the same per-epoch cap (`epoch_budget_usd` and 150 turns, shared by the whole tree).
+A single agent usually stops early while a tree uses its whole budget, so actual spend differs between
+conditions; it is reported as an outcome ($ per solved stage, and the share wasted on unneeded rework from
+the replay), not held equal.
+
+`budget_mode=yoked` remains as an option: the workflow runs C0 first, and every other condition gets the
+mean spend and turns of the C0 run's epochs in the same stage (floors: $0.005, 10 turns). The confirmation
+pilot (run 50756057575) showed why it is not the design: at C0's spend about 90% of tree agents stopped on
+budget, the roots made 1 edit across 21 runs, and same-round rework fell to 1 overwrite in 24 runs, so the
+primary outcome could not be measured.
 
 ## How a run works
 
