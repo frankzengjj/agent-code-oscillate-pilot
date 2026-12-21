@@ -14,7 +14,8 @@ not undos:
     agent and put back by the same agent in the same epoch (a move done in two steps);
   * reindents, spacing, quote style and trailing-comma changes: lines are compared
     by their tokens, without whitespace;
-  * rewrapping: up to 4 lines replaced by up to 4 lines with the same tokens;
+  * rewrapping: up to 6 lines replaced by up to 6 lines with the same text once whitespace,
+    quote style and dangling commas are ignored (bracket-only lines included);
   * extending a line: a line replaced by one that keeps all its tokens and adds
     some (`f(a)` -> `f(a, retries=3)`). Shrinking it back removes the other agent's
     tokens, so that does count.
@@ -87,7 +88,12 @@ class UndoEvent:
 
 
 _TOKEN = re.compile(r"[A-Za-z_]\w*|\d[\w.]*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\S")
-REWRAP_MAX = 4
+REWRAP_MAX = 6                                  # lines on each side, bracket-only lines included
+_DANGLING_COMMA = re.compile(r",(?=[)\]}])|,$")
+
+
+def _quote_norm(toks: list[str]) -> list[str]:
+    return [('"' + t[1:-1] + '"') if t[:1] == "'" and len(t) > 1 else t for t in toks]
 
 
 def tokens(line: str) -> list[str] | None:
@@ -95,10 +101,19 @@ def tokens(line: str) -> list[str] | None:
     s = norm(line)
     if s is None:
         return None
-    toks = [('"' + t[1:-1] + '"') if t[:1] == "'" and len(t) > 1 else t for t in _TOKEN.findall(s)]
+    toks = _quote_norm(_TOKEN.findall(s))
     if toks and toks[-1] == ",":
         toks = toks[:-1]
     return toks or None
+
+
+def wrap_key(line: str) -> str | None:
+    """Whitespace-free text of any non-blank, non-comment line, used to spot rewraps. Unlike
+    tokens() it keeps bracket-only lines and commas, which a rewrap moves between lines."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return None
+    return "".join(_quote_norm(_TOKEN.findall(s)))
 
 
 def _events(grouped: Counter, meta: dict) -> list[UndoEvent]:
@@ -119,6 +134,8 @@ class _Line:
     file: str
     key: str
     toks: list[str]
+    wrap: str = ""
+    trivial: bool = False       # bracket-only and other trivial lines take part in rewraps only
     done: bool = False
 
 
@@ -161,16 +178,17 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
         return gk
 
     for group in _commit_groups(edits):
-        rem, add = [], []
+        rem_all, add_all = [], []
         for e in group:
-            for line in e["removed"]:
-                t = tokens(line)
-                if t:
-                    rem.append(_Line(e, e["file"], "".join(t), t))
-            for line in e["added"]:
-                t = tokens(line)
-                if t:
-                    add.append(_Line(e, e["file"], "".join(t), t))
+            for side, out in (("removed", rem_all), ("added", add_all)):
+                for line in e[side]:
+                    w = wrap_key(line)
+                    if w is None:
+                        continue
+                    t = tokens(line)
+                    out.append(_Line(e, e["file"], "".join(t) if t else "", t or [], w, trivial=not t))
+        rem = [x for x in rem_all if not x.trivial]
+        add = [x for x in add_all if not x.trivial]
         agent, epoch = group[0]["agent"], group[0]["epoch"]
 
         # 1. moves, reorders, reindents, reformatting: same tokens removed and added in this edit
@@ -185,28 +203,34 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
                             alive[(a.file, a.key)].append(alive[(r.file, r.key)].pop())
                         break
 
-        # 2. rewrapping: a few lines replaced by a few lines with the same tokens
+        # 2. rewrapping: a few lines replaced by a few lines with the same text once whitespace,
+        #    quote style and dangling commas are ignored (bracket-only lines count here)
+        def joined(lines: list[_Line]) -> str:
+            return _DANGLING_COMMA.sub("", "".join(x.wrap for x in lines))
+
         for f in {x.file for x in rem}:
-            R = [x for x in rem if x.file == f and not x.done]
-            A = [x for x in add if x.file == f and not x.done]
+            R = [x for x in rem_all if x.file == f and not x.done]
+            A = [x for x in add_all if x.file == f and not x.done]
             for lr in range(1, REWRAP_MAX + 1):
                 for la in range(1, REWRAP_MAX + 1):
                     if lr == la == 1:
                         continue
                     for i in range(len(R) - lr + 1):
                         rw = R[i:i + lr]
-                        if any(x.done for x in rw):
+                        if any(x.done for x in rw) or all(x.trivial for x in rw):
                             continue
-                        joined = "".join(x.key for x in rw)
+                        key = joined(rw)
                         for j in range(len(A) - la + 1):
                             aw = A[j:j + la]
-                            if not any(x.done for x in aw) and "".join(x.key for x in aw) == joined:
-                                owners = [alive[(f, x.key)].pop() for x in rw if alive[(f, x.key)]]
+                            if not any(x.done for x in aw) and joined(aw) == key:
+                                owners = [alive[(f, x.key)].pop() for x in rw
+                                          if not x.trivial and alive[(f, x.key)]]
                                 for x in rw + aw:
                                     x.done = True
                                 if owners:
                                     for x in aw:
-                                        alive[(f, x.key)].append(owners[0])
+                                        if not x.trivial:
+                                            alive[(f, x.key)].append(owners[0])
                                 break
 
         # 3. lines put back: by the agent that removed them in the same epoch (a move done in

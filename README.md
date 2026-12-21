@@ -79,7 +79,8 @@ where 20% or more of its tests are still unrunnable at the end counts as broken.
   descendant), `cousin`, `cross_epoch` and `self`.
 - **Strict counting** (default): lines are compared by their tokens, so reindents, spacing, quote style and
   trailing commas don't count. Moves and reorders (removed and added again in one edit, in any file, or by
-  the same agent within one epoch), rewraps of up to 4 lines and extensions that keep every token of a line
+  the same agent within one epoch), rewraps of up to 6 lines (bracket-only lines and split commas
+  included) and extensions that keep every token of a line
   (`f(a)` to `f(a, retries=3)`) are not undos. Pure additions never are, including new lines inside an old
   block. `detect_undos(edits, strict=False)` gives the first pilot detector for comparison.
 - **Overwrite** = a delete event, **revert** = a re-add event, both cross-agent.

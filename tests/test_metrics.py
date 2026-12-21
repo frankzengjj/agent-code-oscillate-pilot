@@ -180,3 +180,30 @@ def test_strict_churn_ignores_moves():
     edits = [edit(1, "a", 1, added=BLOCK), edit(2, "b", 1, added=BLOCK, removed=BLOCK)]
     assert churn(edits) == 0
     assert churn(edits, strict=False) == 3
+
+
+def test_rewraps_with_bracket_lines_and_split_commas_are_not_undos():
+    # cases the first strict detector missed in pilot run 50488110781
+    cases = [
+        (["        return self.with_name(", "            name, keep_query=keep_query, keep_fragment=keep_fragment",
+          "        )"],
+         ["        return self.with_name(name, keep_query=keep_query, keep_fragment=keep_fragment)"]),
+        (["        print(f'Checking {base} remote... ', end='', flush=True)"],
+         ["        print(f'Checking {base} remote... ',", "              end='', flush=True)"]),
+        (["        if style(spec) not in (pr_description.FULL, pr_description.FULL_NO_BRANCHES):"],
+         ["        if style(spec) not in (", "                pr_description.FULL,",
+          "                pr_description.FULL_NO_BRANCHES):"]),
+        (["    return f(", "        alpha,", "        beta,", "    )"], ["    return f(alpha, beta)"]),
+    ]
+    for old, new in cases:
+        edits = [edit(1, "a", 1, added=old), edit(2, "b", 1, removed=old, added=new)]
+        assert kinds(edits) == [], old
+        # the rewrapped code still belongs to its author
+        edits.append(edit(3, "c", 1, removed=new))
+        assert [k[:3] for k in kinds(edits)] == [("delete", "c", "a")], old
+
+
+def test_changed_text_inside_a_rewrap_still_counts():
+    old = ["    return f(", "        alpha,", "        beta,", "    )"]
+    edits = [edit(1, "a", 1, added=old), edit(2, "b", 1, removed=old, added=["    return f(alpha, gamma)"])]
+    assert kinds(edits) != []
