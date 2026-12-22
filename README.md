@@ -94,6 +94,10 @@ where 20% or more of its tests are still unrunnable at the end counts as broken.
   included) and extensions that keep every token of a line
   (`f(a)` to `f(a, retries=3)`) are not undos. Pure additions never are, including new lines inside an old
   block. `detect_undos(edits, strict=False)` gives the first pilot detector for comparison.
+- **Who wrote a line** comes from the run's git history when it is available (`detect_undos(edits, repo=...)`,
+  `pilot/history.py`): `git blame` names the author of each removed line, and a revert needs the earlier
+  removal in the agent's own working copy. `compute_run_metrics` and the replay both use it. Without `repo`,
+  lines are matched by text only, which miscounts the same text written in separate copies.
 - **Overwrite** = a delete event, **revert** = a re-add event, both cross-agent.
 - **Same-line churn**: lines touched 2+ times within 3 epochs (moves and reformatting excluded).
 - **Depth**: maximum depth reached, and effective depth (deepest level whose agents edited code or delegated).

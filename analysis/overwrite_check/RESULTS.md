@@ -22,6 +22,8 @@ Mostly not waste. "No test changed" cannot be reported as "unneeded" or "wasted"
 - 20 cases is a small sample: the 95% interval for 3 of 20 is 5% to 36%. Small cells are over-represented;
   weighted by cell size, waste is 10%.
 
+> The detector has since been fixed. Use the counts in `RECOUNT.md`, not the ones in the next section.
+
 ## Problems found in the counts (all 181 within-round overwrites, checked with git blame)
 
 `ownership.py` checks who really wrote each removed line. The detector matches lines by text and ignores

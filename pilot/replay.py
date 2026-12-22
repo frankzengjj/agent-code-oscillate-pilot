@@ -106,10 +106,10 @@ def replay_cell(cell: Path, sandbox_for, work: Path, reps: int = 2, timeout: int
     events_log = read_jsonl(cell / "logs" / "events.jsonl")
     parents = {e["agent"]: e["parent"] for e in events_log if e["type"] == "agent_start"}
     by_seq = {e["seq"]: e for e in edits}
-    undos = [u for u in detect_undos(edits) if u.cross_agent]
+    repo = open_history(cell / "history.bundle", work / "history.git")
+    undos = [u for u in detect_undos(edits, repo=repo) if u.cross_agent]
     overwrites = [u for u in undos if u.kind == "delete"]
 
-    repo = open_history(cell / "history.bundle", work / "history.git")
     last = last_commits(repo)
     states_dir = work / "states"
     states_dir.mkdir(parents=True, exist_ok=True)
