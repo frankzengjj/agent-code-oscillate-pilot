@@ -20,6 +20,10 @@ not undos:
     some (`f(a)` -> `f(a, retries=3)`). Shrinking it back removes the other agent's
     tokens, so that does count.
   * adding new lines or functions anywhere, including inside an existing block.
+Pass the run's git repository as `repo` to have the history, not matching text, decide who
+wrote a removed line, and to ignore edits the acting agent's working copy did not hold
+(see history.py). Without it, two agents writing the same text in separate copies, or a
+line that also exists in the original code, can look like an overwrite.
 strict=False is the first pilot detector (whitespace-stripped line text, every
 removed line counted), kept to compare old and new counts.
 
@@ -30,9 +34,13 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+
+from .history import BASE, History
 
 TRIVIAL = re.compile(r"^([\[\](){}:,;]*|pass|else:|try:|finally:|return|continue|break|\"\"\"|''')$")
 MIN_CHARS = 4
@@ -135,6 +143,7 @@ class _Line:
     key: str
     toks: list[str]
     wrap: str = ""
+    no: int | None = None       # line number before (removed) or after (added) the edit
     trivial: bool = False       # bracket-only and other trivial lines take part in rewraps only
     done: bool = False
 
@@ -162,7 +171,7 @@ def _commit_groups(edits: list[dict]) -> list[list[dict]]:
     return groups
 
 
-def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, str, int]]]:
+def _strict_pass(edits: list[dict], repo: Path | None = None) -> tuple[list[UndoEvent], list[tuple[str, str, int]]]:
     """Returns the undo events and the lines each edit really changed (for churn)."""
     alive: dict[tuple[str, str], list[dict]] = defaultdict(list)       # (file, key) -> owners
     removed: dict[tuple[str, str], list[_Removal]] = defaultdict(list)
@@ -170,6 +179,23 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
     grouped: Counter = Counter()
     meta: dict[tuple, dict] = {}
     touches: list[tuple[str, str, int]] = []
+    history = History(repo, edits) if repo else None
+
+    def take_owner(x: _Line) -> dict | None:
+        """The in-run edit that wrote the removed line `x`, if any."""
+        by_text = alive[(x.file, x.key)].pop() if alive[(x.file, x.key)] else None
+        if history and history.has(x.edit):
+            found = history.owner(x.edit, x.no)
+            if found is not None:
+                return None if found is BASE else found
+        return by_text
+
+    def keep_owner(a: _Line, owner: dict | None) -> None:
+        """The added line `a` still belongs to `owner` (None: the original code)."""
+        if owner:
+            alive[(a.file, a.key)].append(owner)
+        if history:
+            history.keep_owner(a.edit, a.no, owner or BASE)
 
     def event(kind: str, file: str, by: dict, of: dict) -> tuple:
         gk = (kind, file, by["seq"], of["seq"])
@@ -181,12 +207,13 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
         rem_all, add_all = [], []
         for e in group:
             for side, out in (("removed", rem_all), ("added", add_all)):
-                for line in e[side]:
+                numbers = history.line_numbers(e, side) if history else [None] * len(e[side])
+                for line, no in zip(e[side], numbers):
                     w = wrap_key(line)
                     if w is None:
                         continue
                     t = tokens(line)
-                    out.append(_Line(e, e["file"], "".join(t) if t else "", t or [], w, trivial=not t))
+                    out.append(_Line(e, e["file"], "".join(t) if t else "", t or [], w, no, trivial=not t))
         rem = [x for x in rem_all if not x.trivial]
         add = [x for x in add_all if not x.trivial]
         agent, epoch = group[0]["agent"], group[0]["epoch"]
@@ -199,8 +226,7 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
                 for a in add:
                     if not a.done and a.key == r.key and (a.file == r.file) == same_file:
                         r.done = a.done = True
-                        if a.file != r.file and alive[(r.file, r.key)]:
-                            alive[(a.file, a.key)].append(alive[(r.file, r.key)].pop())
+                        keep_owner(a, take_owner(r))
                         break
 
         # 2. rewrapping: a few lines replaced by a few lines with the same text once whitespace,
@@ -223,14 +249,12 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
                         for j in range(len(A) - la + 1):
                             aw = A[j:j + la]
                             if not any(x.done for x in aw) and joined(aw) == key:
-                                owners = [alive[(f, x.key)].pop() for x in rw
-                                          if not x.trivial and alive[(f, x.key)]]
+                                owners = [o for o in (take_owner(x) for x in rw if not x.trivial) if o]
                                 for x in rw + aw:
                                     x.done = True
-                                if owners:
-                                    for x in aw:
-                                        if not x.trivial:
-                                            alive[(f, x.key)].append(owners[0])
+                                for x in aw:
+                                    if not x.trivial:
+                                        keep_owner(x, owners[0] if owners else None)
                                 break
 
         # 3. lines put back: by the agent that removed them in the same epoch (a move done in
@@ -245,10 +269,10 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
                 r.used = a.done = True
                 if r.event:
                     grouped[r.event] -= 1
-                if r.owner:
-                    alive[(a.file, a.key)].append(r.owner)
+                keep_owner(a, r.owner)
                 continue
-            earlier = [r for r in removed[(a.file, a.key)] if not r.used]
+            earlier = [r for r in removed[(a.file, a.key)]
+                       if not r.used and (history is None or history.sees(a.edit, r.edit))]
             if earlier:
                 r = earlier[-1]
                 r.used = True
@@ -275,7 +299,7 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
         for r in rem:
             if r.done:
                 continue
-            owner = alive[(r.file, r.key)].pop() if alive[(r.file, r.key)] else None
+            owner = take_owner(r)
             gk = event("delete", r.file, r.edit, owner) if owner else None
             rec = _Removal(r.edit, owner, gk)
             removed[(r.file, r.key)].append(rec)
@@ -288,8 +312,8 @@ def _strict_pass(edits: list[dict]) -> tuple[list[UndoEvent], list[tuple[str, st
     return _events(grouped, meta), touches
 
 
-def detect_undos(edits: list[dict], strict: bool = True) -> list[UndoEvent]:
-    return _strict_pass(edits)[0] if strict else _detect_undos_legacy(edits)
+def detect_undos(edits: list[dict], strict: bool = True, repo: Path | None = None) -> list[UndoEvent]:
+    return _strict_pass(edits, repo)[0] if strict else _detect_undos_legacy(edits)
 
 
 def _detect_undos_legacy(edits: list[dict]) -> list[UndoEvent]:
@@ -381,6 +405,17 @@ def anc_staged(epochs: list[dict]) -> float | None:
     return sum(vals) / len(vals) if vals else None
 
 
+def _run_repo(run_dir: Path, tmp: Path) -> Path | None:
+    """The run's git repository: the live one, or a clone of the saved bundle."""
+    if (run_dir / "wt" / "main" / ".git").exists():
+        return run_dir / "wt" / "main"
+    if (run_dir / "history.bundle").exists():
+        p = subprocess.run(["git", "clone", "-q", "--mirror", str(run_dir / "history.bundle"), str(tmp / "h.git")],
+                           capture_output=True)
+        return tmp / "h.git" if p.returncode == 0 else None
+    return None
+
+
 def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
     logs = run_dir / "logs"
     edits = read_jsonl(logs / "edits.jsonl")
@@ -391,7 +426,9 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
 
     parents = {e["agent"]: e["parent"] for e in events_log if e["type"] == "agent_start"}
     depths = {e["agent"]: e["depth"] for e in events_log if e["type"] == "agent_start"}
-    undos = [u for u in detect_undos(edits) if u.n_lines >= min_lines]
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _run_repo(run_dir, Path(tmp))
+        undos = [u for u in detect_undos(edits, repo=repo) if u.n_lines >= min_lines]
     cross = [u for u in undos if u.cross_agent]
     rel = Counter(u.relation(parents) for u in undos)
 
@@ -415,7 +452,7 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
         "max_depth_reached": max(depths.values(), default=0),
         "epochs_reaching_depth2": sum(1 for ep in epochs if ep.get("max_depth_reached", 0) >= 2),
         "max_effective_depth": max((ep.get("effective_depth", 0) for ep in epochs), default=0),
-        "undo_detector": "strict",
+        "undo_detector": "strict+history" if repo else "strict",
         "edits": len(edits),
         "undo_events": len(undos),
         "cross_agent_undo_events": len(cross),
