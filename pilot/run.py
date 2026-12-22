@@ -175,6 +175,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         meta["stages"].append(dict(stage_rec))
 
     epoch = 0
+    spent_usd = 0.0
     while True:
         cur = stages[si]
         failing = failing_targets(res["outcomes"], cur.target_passed)
@@ -206,6 +207,10 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         if (time.time() - t_start) / 60 > settings.deadline_min:
             meta["status"] = "deadline"
             break
+        cell_left = settings.cell_budget_usd - spent_usd if settings.cell_budget_usd > 0 else None
+        if cell_left is not None and cell_left <= 0:
+            meta["status"] = "cell_budget"
+            break
         epoch += 1
         stage_rec["epochs"] += 1
         shown = failing[:]
@@ -219,9 +224,13 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
             tail=res["tail"][-1500:])
         just_updated = False
         n_before = n_passing(res["outcomes"], cur.target_passed)
-        tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir, budget=settings.budget_for(si + 1),
+        usd, turns = settings.budget_for(si + 1)
+        if cell_left is not None:
+            usd = min(usd, cell_left)
+        tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir, budget=(usd, turns),
                          design_log=design_log, check=round_check(cur.target_passed, res["outcomes"]))
         tree.run(task)
+        spent_usd += tree.budget.spent_usd
         res = test()
         n_after = n_passing(res["outcomes"], cur.target_passed)
         rec = tree.summary() | {
@@ -269,6 +278,8 @@ def main() -> None:
     ap.add_argument("--effort", default="high")
     ap.add_argument("--max-epochs", type=int, default=6)
     ap.add_argument("--epoch-budget-usd", type=float, default=1.0)
+    ap.add_argument("--cell-budget-usd", type=float, default=0.0,
+                    help="hard spend cap for the whole run, 0 = none; reaching it ends the run (status cell_budget)")
     ap.add_argument("--max-turns-per-epoch", type=int, default=150,
                     help="model turns per epoch, shared by all agents (matched across conditions)")
     ap.add_argument("--spawn-mode", default="natural", choices=["natural", "forced"])
@@ -306,6 +317,7 @@ def main() -> None:
     settings = RunSettings(task_id=args.task_id, condition=args.condition, seed=args.seed,
                            model=args.model, provider=args.provider, effort=args.effort, max_epochs=args.max_epochs,
                            epoch_budget_usd=args.epoch_budget_usd,
+                           cell_budget_usd=args.cell_budget_usd,
                            max_turns_per_epoch=args.max_turns_per_epoch, spawn_mode=args.spawn_mode,
                            deadline_min=args.deadline_min,  # reduced by setup time below
                            extra={"task_meta": meta, "chain_stages": args.chain_stages})

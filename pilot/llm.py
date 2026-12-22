@@ -116,6 +116,9 @@ class LLM:
         if self.is_claude:
             # Claude needs explicit cache breakpoints; other models on OpenRouter cache automatically.
             params["cache_control"] = {"type": "ephemeral"}
+        if self.provider == "anthropic":
+            # Thinking counts toward max_tokens; a cut-off turn would look like an agent finishing.
+            params["max_tokens"] = 64000
         if self.effort and self.effort != "none":
             params["output_config"] = {"effort": self.effort}
         return params
@@ -123,7 +126,13 @@ class LLM:
     def call(self, *, system: str, tools: list[dict], messages: list[dict], agent_id: str,
              epoch: int, budget: Budget) -> tuple[list[Any], str, dict, float]:
         t0 = time.time()
-        resp = self.client.messages.create(**self.request_params(system, tools, messages))
+        params = self.request_params(system, tools, messages)
+        if self.provider == "anthropic" and hasattr(self.client.messages, "stream"):
+            # The SDK refuses long non-streaming requests; streaming returns the same final message.
+            with self.client.messages.stream(**params) as stream:
+                resp = stream.get_final_message()
+        else:
+            resp = self.client.messages.create(**params)
         usage = block_to_dict(resp.usage) if resp.usage is not None else {}
         usage = {k: v for k, v in usage.items() if isinstance(v, (int, float))}
         cost = usage_cost(self.model, usage)

@@ -71,7 +71,9 @@ def parse_condition(cid: str) -> tuple[Condition, frozenset[str]]:
 
 # USD per million tokens: input, output, cache read, cache write (5 min).
 PRICES: dict[str, tuple[float, float, float, float]] = {
+    "claude-opus-5-6": (4.0, 20.0, 0.20, 5.0),
     "claude-opus-5-5": (4.0, 20.0, 0.20, 5.0),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10, 2.5),
     "claude-sonnet-5-5": (2.0, 10.0, 0.10, 2.5),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
     "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
@@ -91,6 +93,7 @@ class RunSettings:
     effort: str = "high"
     max_epochs: int = 6
     epoch_budget_usd: float = 1.00     # matched across conditions, shared by all agents in an epoch
+    cell_budget_usd: float = 0.0       # hard cap for the whole run, 0 = none (safety, not a condition)
     max_turns_per_epoch: int = 150    # shared by every agent in the epoch, like the USD budget
     max_turns_per_agent: int = 150     # safety cap only; the shared limits are what bind
     spawn_mode: str = "natural"        # natural | forced (scripted fallback if agents never nest)
