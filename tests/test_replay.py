@@ -111,3 +111,15 @@ def test_wasted_spend_charges_the_overwritten_agent():
     assert sp["usd_per_solved_stage"] == 0.75
     assert sp["wasted_usd_within_round"] == 0.5 and sp["wasted_usd_all"] == 1.0
     assert sp["wasted_share_all"] == round(1 / 3, 4) and sp["wasted_per_solved_stage_all"] == 0.25
+
+
+def test_replay_labels_overwrites_with_missing_commits_unknown(tmp_path):
+    cell = build_cell(tmp_path)
+    edits = [json.loads(line) for line in (cell / "logs" / "edits.jsonl").read_text().splitlines()]
+    edits[2]["commit"] = "0" * 40  # root's overwrite of e1:r.1: commit not in the bundle
+    (cell / "logs" / "edits.jsonl").write_text("".join(json.dumps(e) + "\n" for e in edits))
+    res = replay_cell(cell, lambda mount: LocalSandbox(), tmp_path / "work", reps=1, timeout=120)
+    ow = {(r["by_agent"], r["of_agent"]): r for r in res["events"] if r["kind"] == "overwrite"}
+    r = ow[("e1:r", "e1:r.1")]
+    assert r["test_effect"] == r["test_effect_edit"] == "unknown" and r["missing_commit"]
+    assert ow[("e2:r", "e1:r")]["test_effect"] == "needed"

@@ -150,6 +150,9 @@ class Workspace:
             files = parse_u0_diff(diff)
             _git(wt, "commit", "-q", "--no-verify", "-m", f"{agent_id}: {tool}", env=_author_env(agent_id))
             sha = self.head(wt)
+            # a ref per edit commit keeps it in history.bundle even if the agent later moves
+            # its branch away from it (e.g. git reset/checkout in bash); the replay needs it
+            _git(wt, "update-ref", f"refs/edits/{sha}", sha)
             with self.edits_path.open("a") as f:
                 for path, ch in files.items():
                     self._seq += 1

@@ -40,6 +40,11 @@ def _git(repo: Path, *args: str) -> str:
                           text=True).stdout
 
 
+def _has_commit(repo: Path, rev: str) -> bool:
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", rev + "^{commit}"],
+                          capture_output=True).returncode == 0
+
+
 def open_history(bundle: Path, dest: Path) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
@@ -51,7 +56,7 @@ def open_history(bundle: Path, dest: Path) -> Path:
 def last_commits(repo: Path) -> dict[str, str]:
     """agent id -> its latest commit (children are listed before parents in topo order)."""
     out: dict[str, str] = {}
-    for line in _git(repo, "rev-list", "--all", "--topo-order", "--format=%an").splitlines():
+    for line in _git(repo, "rev-list", "--exclude=refs/edits/*", "--all", "--topo-order", "--format=%an").splitlines():
         if line.startswith("commit "):
             sha = line.split()[1]
         elif line and line not in out:
@@ -114,9 +119,16 @@ def replay_cell(cell: Path, sandbox_for, work: Path, reps: int = 2, timeout: int
         if u.by_seq in plan:
             continue
         c = by_seq[u.by_seq]["commit"]
+        if not _has_commit(repo, c) or not _has_commit(repo, c + "^1"):
+            # older runs: the agent moved its branch away from this commit, so the bundle
+            # lacks it; the overwrite stays in the counts with an unknown test effect
+            plan[u.by_seq] = None
+            print(f"[warn] commit {c[:10]} (edit {u.by_seq}) is not in history.bundle; labelled unknown",
+                  flush=True)
+            continue
         plan[u.by_seq] = {"E": c, "B": _git(repo, "rev-parse", c + "^1").strip(),
                           "A": last.get(u.by_agent, c)}
-    shas = sorted({s for p in plan.values() for s in p.values()})
+    shas = sorted({s for p in plan.values() if p for s in p.values()})
     results: dict[str, dict] = {}
     sandbox: Sandbox = sandbox_for(states_dir)
     try:
@@ -139,7 +151,10 @@ def replay_cell(cell: Path, sandbox_for, work: Path, reps: int = 2, timeout: int
                "by_agent": u.by_agent, "of_agent": u.of_agent, "by_epoch": u.by_epoch,
                "of_epoch": u.of_epoch, "within_round": u.by_epoch == u.of_epoch,
                "relation": u.relation(parents), "n_lines": u.n_lines}
-        if u.kind == "delete":
+        if u.kind == "delete" and plan[u.by_seq] is None:
+            row.update(commit=by_seq[u.by_seq]["commit"], test_effect="unknown", broke=[], fixed=[],
+                       test_effect_edit="unknown", broke_edit=[], fixed_edit=[], missing_commit=True)
+        elif u.kind == "delete":
             p = plan[u.by_seq]
             flaky = set(results[p["B"]]["flaky"]) | set(results[p["A"]]["flaky"]) | set(results[p["E"]]["flaky"])
             b = results[p["B"]]["outcomes"]
