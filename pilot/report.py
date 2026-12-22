@@ -45,7 +45,8 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
             fmt(m["anc"]), fmt(m["cost_usd"])]) + " |")
 
     lines += ["", "## Check 1: do agents really nest to the condition's depth?", ""]
-    multi = [m for m in runs if not (m["condition"] or "").startswith("C0")]
+    # a +pick tree chooses its own depth, so there is no target to reach
+    multi = [m for m in runs if not (m["condition"] or "").startswith("C0") and "+pick" not in (m["condition"] or "")]
     if multi:
         ok = [m for m in multi if m["max_depth_reached"] >= _depth(m["condition"])]
         lines += [f"- Multi-agent runs that reached their condition's depth: **{len(ok)} / {len(multi)}**"]

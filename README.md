@@ -66,7 +66,9 @@ agent's name and logged to `edits.jsonl`. Changes to `tests/` are reverted.
 **When the code first passes.** After every change and merge the harness tests a clean export of that copy, until
 one passes every test the round requires and breaks none that passed at the round's start. It logs what the round had
 spent by that change (`first_pass` in `epochs.jsonl`), so the spend after it (`usd_after_pass`) needs no replay. This
-happens in every condition; only `+stop` acts on it. Agents are not told the result.
+happens in every condition; only `+stop` acts on it. Agents are not told the result. The official test run before and
+after each round uses a clean export too, so ignored files an agent leaves behind (such as a compiled extension) can't
+change which tests exist.
 
 ### Chained (long-horizon) runs
 

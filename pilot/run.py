@@ -112,15 +112,28 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     rng = random.Random(settings.seed)
     design_log = DesignLog(logs / "design_log.jsonl") if settings.design_log else None
 
+    def test_commit(sha: str) -> tuple[dict, list[str]]:
+        """Test a clean export of a commit. Returns the result and the files the run generated.
+
+        Never the working copy: ignored leftovers there change which tests exist (an agent that
+        builds yarl's C extension adds about 500 parametrized tests to every later run).
+        """
+        d = ws.export(sha, run_dir / "wt" / ".checks" / sha[:12])
+        before = {p for p in d.rglob("*") if p.is_file()}
+        try:
+            r = sandbox.run_tests(d, reports, settings.test_timeout_s)
+            made = [str(p.relative_to(d)) for p in d.rglob("*") if p.is_file() and p not in before]
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        return r, made
+
     def round_check(target: set[str], start: dict[str, str]):
         """Does a commit pass every required test and break none that passed at the round's start?"""
         passed_before = {t for t, o in start.items() if o == "passed"}
 
         def check(sha: str) -> bool:
-            d = ws.export(sha, run_dir / "wt" / ".checks" / sha[:12])
             t0 = time.time()
-            out = sandbox.run_tests(d, reports, settings.test_timeout_s)["outcomes"]
-            shutil.rmtree(d, ignore_errors=True)
+            out = test_commit(sha)[0]["outcomes"]
             missing = failing_targets(out, target)
             broken = [t for t in passed_before if out.get(t) != "passed"]
             ws.log_event(type="check", epoch=epoch, commit=sha, failing=len(missing), broken=len(broken),
@@ -129,9 +142,8 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         return check
 
     def test() -> dict:
-        shutil.rmtree(ws.main / ".hypothesis", ignore_errors=True)
-        r = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
-        ws.after_harness_tests(ws.main)
+        r, made = test_commit(ws.publish(ws.main))
+        ws.ignore_generated(made)
         return r
 
     if stages[0].tests_dir is not None:

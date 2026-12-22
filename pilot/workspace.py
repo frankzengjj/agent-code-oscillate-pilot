@@ -18,9 +18,8 @@ import os
 import re
 import shutil
 import subprocess
-import tarfile
-import io
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,32 +119,29 @@ class Workspace:
         """Write the files of a published commit to `dest`, without git data."""
         shutil.rmtree(dest, ignore_errors=True)
         dest.mkdir(parents=True)
-        data = subprocess.run(["git", "archive", sha], cwd=self.store, check=True, capture_output=True).stdout
-        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-            tar.extractall(dest, filter="data")
+        index = self.store / f"export-{uuid.uuid4().hex[:8]}"   # not `git archive`: it obeys export-ignore
+        try:
+            _git(self.store, f"--work-tree={dest}", "checkout", "-q", "-f", sha, "--", ".",
+                 env={"GIT_INDEX_FILE": str(index)})
+        finally:
+            index.unlink(missing_ok=True)
         return dest
 
-    def after_harness_tests(self, wt: Path) -> list[str]:
-        """Called after the harness itself runs the tests, when all agent work is committed.
-
-        Files the test run generated (parser tables, caches...) are not agent edits:
-        untracked ones are added to the shared exclude file, tracked ones are restored.
-        """
+    def ignore_generated(self, files: list[str]) -> list[str]:
+        """Files the harness's own test runs generated (parser tables, caches...) are not agent
+        edits when an agent's test run creates them too: ignore them in the main copy, and so
+        in every copy forked from it."""
         with self._lock:
-            untracked = _git(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n")
-            untracked = [u for u in untracked if u.strip()]
-            if untracked:
-                common = Path(_git(wt, "rev-parse", "--git-common-dir").stdout.strip())
-                if not common.is_absolute():
-                    common = wt / common
-                exclude = common / "info" / "exclude"
+            p = subprocess.run(["git", "check-ignore", "--stdin"], cwd=self.main, input="\n".join(files),
+                               capture_output=True, text=True)
+            new = sorted(set(files) - set(p.stdout.splitlines()))
+            if new:
+                exclude = self.main / ".git" / "info" / "exclude"
                 exclude.parent.mkdir(parents=True, exist_ok=True)
                 with exclude.open("a") as f:
-                    f.write("\n".join("/" + u for u in untracked) + "\n")
-            _git(wt, "checkout", "--", ".", check=False)
-            if untracked:
-                self.log_event(type="harness_generated_files", files=untracked[:200])
-            return untracked
+                    f.write("\n".join("/" + u for u in new) + "\n")
+                self.log_event(type="harness_generated_files", files=new[:200])
+            return new
 
     def replace_tests(self, tests_src: Path, label: str) -> int:
         """Swap in a new tests/ directory (next stage of a chained run).

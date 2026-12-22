@@ -166,3 +166,40 @@ def test_picked_trees_never_exceed_seven_agents(tmp_path: Path):
 
     m, _ = run(tmp_path, "C3+pick", greedy)
     assert m["agents_total"] == 7 and m["max_depth_reached"] == 2
+
+
+def test_ignored_leftovers_do_not_change_the_tests(tmp_path: Path, monkeypatch):
+    """An ignored file in the main copy that adds passing tests (like yarl's compiled extension)
+    must not count as tests that every later commit breaks."""
+    import test_conditions
+    monkeypatch.setattr(test_conditions, "TESTS", (
+        "from pathlib import Path\nimport pytest\n\n"
+        "IMPLS = ['py'] + (['c'] if Path('built.so').exists() else [])\n\n"
+        "@pytest.mark.parametrize('impl', IMPLS)\ndef test_impl(impl):\n    pass\n\n"
+        "def test_add():\n    import calc\n    assert calc.add(2, 3) == 5\n\n"
+        "def test_mul():\n    import calc\n    assert calc.mul(2, 3) == 6\n"))
+
+    def policy(agent, messages):
+        turn = (len(messages) - 1) // 2
+        if agent == "e1:r" and turn == 0:
+            return [tool("bash", command="echo built.so >> .gitignore; touch built.so")]
+        if agent == "e2:r" and turn == 0:
+            return [tool("bash", command=SOLVE)]
+        return [text("done")]
+
+    m, run_dir = run(tmp_path, "C0", policy, max_epochs=2)
+    assert (run_dir / "wt" / "main" / "built.so").exists()
+    assert m["status"] == "solved" and rounds(run_dir)[1]["first_pass"]["agent"] == "e2:r"
+
+
+def test_files_made_by_the_harness_test_run_are_ignored_in_every_copy(tmp_path: Path):
+    from pilot.workspace import Workspace
+    start = tmp_path / "start"
+    start.mkdir()
+    (start / "a.py").write_text("x = 1\n")
+    (tmp_path / "run").mkdir()
+    ws = Workspace.create(tmp_path / "run", start)
+    assert ws.ignore_generated(["parser.out", "__pycache__/a.pyc"]) == ["parser.out"]
+    child = ws.fork(ws.main, "e1:r.1", 1)
+    (child / "parser.out").write_text("generated")
+    assert ws.capture(child, "e1:r.1", 1, "bash") == ([], [])
