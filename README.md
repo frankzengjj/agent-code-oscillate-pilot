@@ -26,6 +26,11 @@ Flags can be added to any condition id, e.g. `C3+log` or `C2+sib`:
   `reverses` when undoing an earlier one). Every brief starts with the latest 40 entries, `read_design_log`
   shows all, and the log lasts for the whole run. It is held by the harness, outside the repository.
 
+- `+stop`, stop rule: the harness stops the whole tree as soon as one agent's copy passes every test the
+  round requires and breaks none that passed at its start. That copy becomes the main code and the rest is dropped.
+- `+pick`, the tree picks its size: the root must delegate but chooses how many sub-agents to start (1 to 6 in C3).
+  They may delegate or not, up to 7 agents and the condition's depth. It ignores `spawn_mode`.
+
 **Matched agent count.** Each tree may hold 7 agents. A spawning agent with L levels below it and q agents
 of quota may start min(max children, q // L) children and splits the rest of its quota among them, so in
 forced mode every multi-agent condition builds exactly 7 agents at its full depth.
@@ -49,7 +54,7 @@ Each run follows SWE-CI's CI loop for up to `max_epochs` epochs:
 1. Run the target commit's tests on the current code inside the task's Docker image.
 2. Give a root agent the tests that should pass but don't.
 3. The root agent works with bash and file tools. In C3 it also has `spawn_agents`; sub-agents get only
-   the instructions their parent writes, work in their own git worktree, and are merged back when they finish.
+   the instructions their parent writes, work in their own copy, and are merged back when they finish.
 4. Run the tests again, log the epoch, repeat.
 
 All agents use the same model, effort, prompts and tools. Each epoch has one USD budget shared by every
@@ -57,6 +62,13 @@ agent in the tree, the same in both conditions, so differences are not just extr
 
 Every file change, whether made through `write_file`, `edit_file` or bash, is committed under the acting
 agent's name and logged to `edits.jsonl`. Changes to `tests/` are reverted.
+
+**When the code first passes.** After every change and merge the harness tests a clean export of that copy, until
+one passes every test the round requires and breaks none that passed at the round's start. It logs what the round had
+spent by that change (`first_pass` in `epochs.jsonl`), so the spend after it (`usd_after_pass`) needs no replay. This
+happens in every condition; only `+stop` acts on it. Agents are not told the result. The official test run before and
+after each round uses a clean export too, so ignored files an agent leaves behind (such as a compiled extension) can't
+change which tests exist.
 
 ### Chained (long-horizon) runs
 
@@ -156,8 +168,13 @@ python -m pilot.report runs
 
 ## Isolation
 
+Each agent with its own copy works in a separate repository, holding only the history it started from, with no remote.
+Every agent also has its own container, with only its copy mounted, always at `/workspace/repo`. So it cannot read other
+agents' branches, folders or `/tmp`. (Up to run 50909979351 agents shared one git store and one container, and could.)
+The harness collects all commits in `store.git`, which no container mounts; `history.bundle` is made from it.
+
 Agents run in the task's Docker image with **no network** (`--network none`), and the container mounts
-only the agents' worktrees. The target commit, the dataset (whose `code.zip` holds the full upstream
+only that agent's working copy. The target commit, the dataset (whose `code.zip` holds the full upstream
 history), run metadata and every agent's transcript stay outside it. Without this, agents in the first
 test run downloaded the upstream project and copied the answer.
 

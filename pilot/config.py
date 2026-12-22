@@ -10,6 +10,10 @@ A condition id may carry flags, e.g. "C3+sib+log":
         its siblings' assignments (and the reports of siblings that already finished).
   +log  shared design log: agents record structural decisions with a reason, every
         brief includes the log, and reversing a logged decision must be logged first.
+  +stop stop rule: the harness stops the whole tree as soon as one agent's copy passes the
+        round's required tests and breaks none that passed before, and keeps that copy.
+  +pick tree picks its size: the root must delegate but chooses how many sub-agents to
+        start; they may delegate or not, up to the condition's agent and depth limits.
 """
 
 from __future__ import annotations
@@ -47,7 +51,8 @@ CONDITIONS: dict[str, Condition] = {
                     concurrent=True),
 }
 
-FLAGS = {"sib": "sibling context shown", "log": "shared design log"}
+FLAGS = {"sib": "sibling context shown", "log": "shared design log",
+         "stop": "stop at the first passing copy", "pick": "agents choose the team size"}
 
 
 def parse_condition(cid: str) -> tuple[Condition, frozenset[str]]:
@@ -59,12 +64,16 @@ def parse_condition(cid: str) -> tuple[Condition, frozenset[str]]:
         raise ValueError(f"unknown condition flag(s) {sorted(unknown)}; known: {sorted(FLAGS)}")
     if "sib" in flags and CONDITIONS[base].max_depth == 0:
         raise ValueError("+sib needs a condition with sub-agents")
+    if "pick" in flags and CONDITIONS[base].max_depth == 0:
+        raise ValueError("+pick needs a condition with sub-agents")
     return CONDITIONS[base], frozenset(flags)
 
 
 # USD per million tokens: input, output, cache read, cache write (5 min).
 PRICES: dict[str, tuple[float, float, float, float]] = {
+    "claude-opus-5-6": (4.0, 20.0, 0.20, 5.0),
     "claude-opus-5-5": (4.0, 20.0, 0.20, 5.0),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10, 2.5),
     "claude-sonnet-5-5": (2.0, 10.0, 0.10, 2.5),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
     "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
@@ -84,6 +93,7 @@ class RunSettings:
     effort: str = "high"
     max_epochs: int = 6
     epoch_budget_usd: float = 1.00     # matched across conditions, shared by all agents in an epoch
+    cell_budget_usd: float = 0.0       # hard cap for the whole run, 0 = none (safety, not a condition)
     max_turns_per_epoch: int = 150    # shared by every agent in the epoch, like the USD budget
     max_turns_per_agent: int = 150     # safety cap only; the shared limits are what bind
     spawn_mode: str = "natural"        # natural | forced (scripted fallback if agents never nest)
@@ -112,6 +122,14 @@ class RunSettings:
     @property
     def design_log(self) -> bool:
         return "log" in self.flags
+
+    @property
+    def stop_rule(self) -> bool:
+        return "stop" in self.flags
+
+    @property
+    def pick_size(self) -> bool:
+        return "pick" in self.flags
 
     def budget_for(self, stage: int) -> tuple[float, int]:
         """(USD, turns) for one epoch of the given 1-based stage."""

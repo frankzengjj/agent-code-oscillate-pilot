@@ -45,7 +45,8 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
             fmt(m["anc"]), fmt(m["cost_usd"])]) + " |")
 
     lines += ["", "## Check 1: do agents really nest to the condition's depth?", ""]
-    multi = [m for m in runs if not (m["condition"] or "").startswith("C0")]
+    # a +pick tree chooses its own depth, so there is no target to reach
+    multi = [m for m in runs if not (m["condition"] or "").startswith("C0") and "+pick" not in (m["condition"] or "")]
     if multi:
         ok = [m for m in multi if m["max_depth_reached"] >= _depth(m["condition"])]
         lines += [f"- Multi-agent runs that reached their condition's depth: **{len(ok)} / {len(multi)}**"]
@@ -58,6 +59,20 @@ def build(runs: list[dict], threshold: int = POWER_THRESHOLD) -> str:
         lines.append(f"- Verdict: **{'PASS' if len(ok) == len(multi) else 'FAIL'}**")
     else:
         lines.append("- No multi-agent runs.")
+
+    timed = [m for m in runs if m.get("rounds_with_first_pass")]
+    if timed:
+        lines += ["", "## Spend after the code first passed", "",
+                  "Solved rounds only. \"After\" is what the round spent once some agent's copy passed every "
+                  "required test and broke none that passed before.", "",
+                  "| task | cond | seed | rounds solved | with a known first pass | passed, then lost | "
+                  "$ after, per round | share after | agents per round | $ per solved stage |", "|" + "---|" * 10]
+        for m in sorted(timed, key=lambda r: (r["task_id"] or "", r["condition"] or "", r["seed"] or 0)):
+            lines.append("| " + " | ".join(str(v) for v in [
+                m["task_id"], m["condition"], m["seed"], m["rounds_solved"], m["rounds_with_first_pass"],
+                m["rounds_passed_then_lost"], fmt(m["usd_after_pass_per_solved_round"], 4),
+                fmt(m["share_after_pass"]), fmt(m["agents_per_round"], 1),
+                fmt(m.get("spend_per_solved_stage"), 4)]) + " |")
 
     lines += ["", f"## Check 2: are cross-agent undos frequent enough to measure (>= {threshold} per run)?", ""]
     for cond in sorted({m["condition"] for m in runs}):
