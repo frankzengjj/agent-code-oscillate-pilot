@@ -1,0 +1,957 @@
+{
+ "agent": "e20:r.1.1.1",
+ "parent": "e20:r.1.1",
+ "depth": 3,
+ "system": "You are a software engineering agent maintaining a Python repository.\nYour agent id: AGENT_ID=e20:r.1.1.1\nRepository root (your working copy): /tmp/pilot/cell/run/wt/e20_r.1.1.1\nRun tests with: PYTHONPATH=src:. python -m pytest tests -q\nRules:\n- Do not modify anything under tests/. Changes there are reverted automatically.\n- Make focused, high-quality changes that keep the code easy to change later.\n- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.\n",
+ "messages": [
+  {
+   "role": "user",
+   "content": "You are working in the repo root of a Python AHRS library (your working copy). Repo rules: you may ONLY create/modify source files under `ahrs/`. NEVER modify anything under `tests/`. Run tests with `PYTHONPATH=src:. python -m pytest ...`.\n\nGOAL: Create a new file `ahrs/filters/ukf.py` implementing an Unscented Kalman Filter `UKF` estimator so these 4 tests pass:\n- tests/test_estimators.py::TestUKF::test_gyr_acc\n- tests/test_estimators.py::TestUKF::test_gyr_acc_mag\n- tests/test_estimators.py::TestUKF::test_wrong_input_vector_types\n- tests/test_estimators.py::TestUKF::test_wrong_input_vectors\n\nDO NOT modify `ahrs/filters/__init__.py` (another agent handles that line). To test your file directly you can import via `from ahrs.filters.ukf import UKF` in a scratch python command, but the tests use `ahrs.filters.UKF`; since the export line is handled by another agent, you can temporarily add it locally to run the tests, but you MUST revert/leave `__init__.py` unchanged in your final diff (do not include that line). Preferred: test by directly importing your class and replicating the test assertions in a scratch python -c script, AND if needed temporarily add the line then remove it before finishing.\n\nSTEP 1 - READ these files first:\n- tests/test_estimators.py (class TestUKF around lines 895-936; top of file: THRESHOLD=0.5, SENSOR_DATA=ahrs.Sensors(num_samples=1000, in_degrees=False), REFERENCE_QUATERNIONS=SENSOR_DATA.quaternions)\n- ahrs/filters/ekf.py IN FULL (mirror its structure, imports, docstring style, `_set_measurement_noise_covariance`, `_set_reference_frames`, `_assert_validity_of_inputs`, `_compute_all`, `Omega`, `f`, `h`, `update`).\n- ahrs/utils/core.py `_assert_numerical_iterable`\n- ahrs/common/orientation.py `acc2q`, `ecompass`, `q2R`\n- ahrs/common/mathfuncs.py `skew`\n\nREQUIRED API:\n- Constructor signature: `UKF(gyr=None, acc=None, mag=None, frequency=100.0, frame='NED', **kwargs)`.\n- When both gyr and acc are given (arrays shape M-by-3), set `self.Q` to an M-by-4 numpy array of unit quaternions, first quaternion initialized from the first acc (or acc+mag if mag given) via `acc2q` / `ecompass`, NOT zeros. Mirror EKF: normalize Q[0], loop t in 1..M-1 calling `self.update(Q[t-1], gyr[t], acc[t], mag[t]?)`.\n- Support kwargs `q0`, `magnetic_ref`, `noises`, `var_gyr`, `var_acc`, `var_mag`, `Dt`, `P` in the same spirit as EKF.\n\nVALIDATION SEMANTICS (must raise EXACTLY these types; mirror EKF's `_assert_validity_of_inputs` + `_compute_all`):\n- gyr / acc not a numerical iterable (e.g. 1.0, \"string\", True) -> TypeError\n- mag not numerical iterable when given (2.0, True, string) -> TypeError\n- sample vectors containing strings, e.g. gyr=['1.0',2.0,3.0] -> TypeError (use `_assert_numerical_iterable`)\n- size mismatch / wrong sample count -> ValueError. Specifically these must raise ValueError:\n    gyr=gyr[:2] with full acc (shape mismatch);\n    acc=[1.0,2.0,3.0] with full gyr;  acc=[1.0,2.0] with mag=[2.0,3.0,4.0];\n    acc=[1.0,2.0,3.0,4.0] with mag=[2.0,3.0,4.0,5.0];\n    acc=np.zeros(3) with full gyr;  mag=np.zeros(3) with full gyr/acc.\n  NOTE: `_assert_numerical_iterable` returns OK for np.zeros(3) (it is a float array of shape (3,)), so shape/positive-norm checks must produce the ValueError. Mirror EKF's `if self.acc.shape != self.gyr.shape: raise ValueError(...)` and same for mag. `np.zeros(3)` has shape (3,) while gyr is (1000,3), so the shape check catches it -> ValueError. Ensure tests that pass single-sample rows like gyr=self.gyroscopes[0] (shape (3,)), acc=[1.0,2.0,3.0], mag=['2.0',3.0,4.0] raise TypeError from the type check (check mag/acc numerical iterable BEFORE shape logic as appropriate, i.e. call _assert_numerical_iterable on gyr, acc, and mag before comparing shapes; the string-mag case must TypeError not ValueError).\n\nALGORITHM (must reach mean qad < 0.5 vs REFERENCE_QUATERNIONS for both IMU and MARG; EKF gets ~0.13 IMU / ~0.04 MARG on this data):\nImplement an unscented Kalman filter on the quaternion state with the standard unscented transform (Cholesky of the state covariance). Robust simple scheme: 4-D state q (unit quaternion), P 4x4, sigma points X = mean \u00b1 columns of chol((n+lambda) P) with standard weights, propagate each through the quaternion process model f(q, omega, dt) = (I + 0.5*dt*Omega(omega)) @ q (same quaternion product form as EKF), renormalize each propagated sigma quaternion, compute predicted mean (renormalized weighted sum) and covariance + process noise, then transform through measurement model h(q) = C(q)^T @ a_ref (and m_ref for MARG) using normalized acc (and mag), compute innovation covariance and cross-covariance, Kalman gain, update. Handle quaternion sign/hemisphere by flipping sigma points to the same hemisphere as the mean. Add small jitter to covariance diagonal before Cholesky to stay numerically safe. Use `self.a_ref = [0,0,1]` for frame='NED' and `[0,0,-1]` for 'ENU'; for mag reference use normalized measured mag (first sample) or a default Earth-field ref similar to EKF's m_ref. Keep default measurement noise similar to EKF (acc var ~0.25, mag var ~0.64) and process noise ~0.09; tune only if needed.\n\nUseful implementation notes: n=4, standard UKF params alpha=1e-3 (or 1.0), beta=2.0, kappa=0.0 or 3-n. lambda = alpha**2*(n+kappa)-n. Weights: Wm[0]=lambda/(n+lambda), Wc[0]=lambda/(n+lambda)+(1-alpha**2+beta), others 1/(2(n+lambda)). Sigma point spread = sqrt(n+lambda)*chol(P). For a 4-D direct UKF the quaternion renormalization of sigma points keeps it stable. Ensure predicted covariance is symmetric (P = 0.5*(P+P.T)). Update: innovation z - h_mean, S = sum Wc (Z-h_mean)(Z-h_mean)^T + R, Cxz = sum Wc (X - x_mean)(Z - h_mean)^T, K = Cxz inv(S), q = x_mean + K v, normalize, P = P - K S K^T.\n\nSTEP 3: Iterate: write a scratch script that constructs SENSOR_DATA and computes mean qad for both IMU and MARG, printing values, until both are < 0.5 with margin (ideally close to EKF). Then run `PYTHONPATH=src:. python -m pytest tests/test_estimators.py::TestUKF -q` (you may temporarily add the export line to ahrs/filters/__init__.py to run this, but REMOVE it before finishing). Also run the full file `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` to ensure no regression.\n\nREPORT BACK: the exact mean qad values for IMU and MARG, the pass/fail counts for TestUKF and the full file, and the algorithm/tuning you applied. Leave only `ahrs/filters/ukf.py` as your final change (plus no __init__.py change)."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me start by reading the relevant files.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "I'll start by reading the relevant files to understand the structure and requirements.",
+     "type": "text"
+    },
+    {
+     "id": "call-3a3e17de-6ddd-424a-b227-31030ad26ed6",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "sed -n '1,60p' tests/test_estimators.py; echo \"-----\"; sed -n '880,950p' tests/test_estimators.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-982374a0-030e-44d2-8908-ed9c98de6173",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cat ahrs/filters/ekf.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-3a3e17de-6ddd-424a-b227-31030ad26ed6",
+     "content": "[exit 0]\n#!/usr/bin/env python3\nimport unittest\nimport numpy as np\nimport ahrs\n\nTHRESHOLD = 0.5\n\n# Generate random attitudes\nSENSOR_DATA = ahrs.Sensors(num_samples=1000, in_degrees=False)\nREFERENCE_QUATERNIONS = SENSOR_DATA.quaternions\nREFERENCE_ROTATIONS = SENSOR_DATA.rotations\n\nclass TestTRIAD(unittest.TestCase):\n    def setUp(self) -> None:\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_multiple_values(self):\n        triad = ahrs.filters.TRIAD(self.accelerometers, self.magnetometers, v1=SENSOR_DATA.reference_gravitational_vector, v2=SENSOR_DATA.reference_magnetic_vector)\n        triad_rotations = np.transpose(triad.A, (0, 2, 1))\n        self.assertLess(np.nanmean(ahrs.utils.metrics.chordal(REFERENCE_ROTATIONS, triad_rotations)), THRESHOLD)\n\n    def test_wrong_frame(self):\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, frame=1.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, frame=[1.0, 2.0, 3.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, frame='Up')\n\n    def test_wrong_vectors(self):\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=1.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w2=1.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=1.0, w2=2.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=\"[1., 2., 3.]\", w2=\"[2., 3., 4.]\")\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=True)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w2=True)\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1.0, 2.0], w2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=np.copy(1.0), w2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[2.0, 3.0, 4.0], w2=np.copy(1.0))\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=np.zeros(3), w2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[2.0, 3.0, 4.0], w2=np.zeros(3))\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=[1.0, 2.0], v2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=np.copy(1.0), v2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=[2.0, 3.0, 4.0], v2=np.copy(1.0))\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=np.zeros(3), v2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=[2.0, 3.0, 4.0], v2=np.zeros(3))\n\nclass TestSAAM(unittest.TestCase):\n    def setUp(self) -> None:\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_single_values(self):\n        saam_quaternion = ahrs.Quaternion(ahrs.filters.SAAM(self.accelerometers[0], self.magnetometers[0]).Q)\n        self.assertLess(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS[0], saam_quaternion.conjugate), THRESHOLD)\n\n    def test_single_values_as_rotation(self):\n        saam_rotation = ahrs.filters.SAAM(self.accelerometers[0], self.magnetometers[0], representation='rotmat').A\n        self.assertLess(ahrs.utils.metrics.chordal(REFERENCE_ROTATIONS[0], saam_rotation.T), THRESHOLD)\n\n    def test_multiple_values(self):\n        saam_quaternions = ahrs.QuaternionArray(ahrs.filters.SAAM(self.accelerometers, self.magnetometers).Q)\n-----\n        self.assertRaises(TypeError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, P=True)\n        self.assertRaises(TypeError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, P=\"[1.0, 0.0, 0.0, 0.0]\")\n        self.assertRaises(ValueError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, P=[1.0])\n        self.assertRaises(ValueError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, P=[1.0, 0.0, 0.0])\n        self.assertRaises(ValueError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, P=np.eye(5, 4))\n\n    def test_wrong_spectral_noises_array(self):\n        self.assertRaises(TypeError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=1)\n        self.assertRaises(TypeError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=1.0)\n        self.assertRaises(TypeError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=True)\n        self.assertRaises(TypeError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=\"[1.0, 0.0, 0.0, 0.0]\")\n        self.assertRaises(ValueError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=[1.0])\n        self.assertRaises(ValueError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=[1.0, 2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.EKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers, noises=np.eye(5, 4))\n\nclass TestUKF(unittest.TestCase):\n    def setUp(self) -> None:\n        # Synthetic sensor data\n        self.gyroscopes = np.copy(SENSOR_DATA.gyroscopes)\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_gyr_acc(self):\n        orientation = ahrs.QuaternionArray(ahrs.filters.UKF(gyr=self.gyroscopes, acc=self.accelerometers).Q)\n        self.assertLess(np.nanmean(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS, orientation)), THRESHOLD)\n\n    def test_gyr_acc_mag(self):\n        orientation = ahrs.QuaternionArray(ahrs.filters.UKF(gyr=self.gyroscopes, acc=self.accelerometers, mag=self.magnetometers).Q)\n        self.assertLess(np.nanmean(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS, orientation)), THRESHOLD)\n\n    def test_wrong_input_vectors(self):\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=1.0, acc=self.accelerometers)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=\"self.gyroscopes\", acc=self.accelerometers)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=True, acc=self.accelerometers)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=1.0)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=\"self.accelerometers\")\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=True)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=1.0, mag=2.0)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=2.0)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=1.0, mag=self.magnetometers)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=\"self.accelerometers\", mag=\"self.magnetometers\")\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes[0], acc=self.accelerometers[0], mag=True)\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=True, mag=[1.0, 2.0, 3.0])\n        self.assertRaises(ValueError, ahrs.filters.UKF, gyr=self.gyroscopes[:2], acc=self.accelerometers, mag=self.magnetometers)\n        self.assertRaises(ValueError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=[1.0, 2.0, 3.0])\n        self.assertRaises(ValueError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=[1.0, 2.0], mag=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=[1.0, 2.0, 3.0, 4.0], mag=[2.0, 3.0, 4.0, 5.0])\n        self.assertRaises(ValueError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=np.zeros(3), mag=self.magnetometers)\n        self.assertRaises(ValueError, ahrs.filters.UKF, gyr=self.gyroscopes, acc=self.accelerometers, mag=np.zeros(3))\n\n    def test_wrong_input_vector_types(self):\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=['1.0', 2.0, 3.0], acc=self.accelerometers[0], mag=self.magnetometers[0])\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=['1.0', '2.0', '3.0'], acc=self.accelerometers[0], mag=self.magnetometers[0])\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes[0], acc=['1.0', 2.0, 3.0], mag=[2.0, 3.0, 4.0])\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes[0], acc=[1.0, 2.0, 3.0], mag=['2.0', 3.0, 4.0])\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes[0], acc=['1.0', '2.0', '3.0'], mag=[2.0, 3.0, 4.0])\n        self.assertRaises(TypeError, ahrs.filters.UKF, gyr=self.gyroscopes[0], acc=[1.0, 2.0, 3.0], mag=['2.0', '3.0', '4.0'])\n\nclass TestTilt(unittest.TestCase):\n    def setUp(self) -> None:\n        # Synthetic sensor data\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_acc_mag(self):\n        orientation = ahrs.QuaternionArray(ahrs.filters.Tilt(acc=self.accelerometers, mag=self.magnetometers).Q)\n        self.assertLess(np.nanmean(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS, orientation)), THRESHOLD)\n\n    def test_acc_mag_return_rotmat(self):\n        tilt = ahrs.filters.Tilt(acc=SENSOR_DATA.accelerometers, mag=SENSOR_DATA.magnetometers, representation='rotmat')\n        self.assertLess(np.nanmean(ahrs.utils.metrics.chordal(REFERENCE_ROTATIONS, tilt.Q)), THRESHOLD)\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-982374a0-030e-44d2-8908-ed9c98de6173",
+     "content": "[exit 0]\n# -*- coding: utf-8 -*-\n\"\"\"\nExtended Kalman Filter\n======================\n\nThe Extended Kalman Filter is one of the most used algorithms in the world, and\nthis module will use it to compute the attitude as a quaternion with the\nobservations of tri-axial gyroscopes, accelerometers and magnetometers.\n\nThe **state** is the physical state, which can be described by dynamic\nvariables. The **noise** in the measurements means that there is a certain\ndegree of uncertainty in them [Hartikainen2011]_.\n\nA `dynamical system <https://en.wikipedia.org/wiki/Dynamical_system>`_ is a\nsystem whose state evolves over time, so differential equations are normally\nused to model them [Labbe2015]_. There is also noise in the dynamics of the\nsystem, **process noise**, which means we cannot be entirely deterministic, but\nwe can get indirect noisy measurements.\n\nHere, the term **filtering** refers to the process of *filtering out* the noise\nin the measurements to provide an optimal estimate for the state, given the\nobserved measurements.\n\nThe instantaneous state of the system is represented with a vector updated\nthrough discrete time increments to generate the next state. The simplest of\nthe state space models are linear models [Hartikainen2011]_, which can be\nexpressed with equations of the following form:\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\mathbf{x}_t &=& \\\\mathbf{Fx}_{t-1} + \\\\mathbf{w}_x \\\\\\\\\n    \\\\mathbf{z}_t &=& \\\\mathbf{Hx}_t + \\\\mathbf{w}_z\n    \\\\end{array}\n\nwhere\n\n- :math:`\\\\mathbf{x}_t\\\\in\\\\mathbb{R}^n` is the **state** of the system\n  describing the condition of :math:`n` elements at time :math:`t`.\n- :math:`\\\\mathbf{z}_t\\\\in\\\\mathbb{R}^m` are the **measurements** at time :math:`t`.\n- :math:`\\\\mathbf{w}_x\\\\sim\\\\mathcal{N}(\\\\mathbf{0}, \\\\mathbf{Q}_t)` is the\n  **process noise** at time :math:`t`.\n- :math:`\\\\mathbf{w}_z\\\\sim\\\\mathcal{N}(\\\\mathbf{0}, \\\\mathbf{R}_t)` is the\n  **measurement noise** at time :math:`t`.\n- :math:`\\\\mathbf{F}\\\\in\\\\mathbb{R}^{n\\\\times n}` is called either the **State\n  Transition Matrix** or the **Fundamental Matrix**, and sometimes is\n  represented with :math:`\\\\mathbf{\\\\Phi}`. It depends on the literature.\n- :math:`\\\\mathbf{H}` is the measurement model matrix.\n\nMany linear models are also described with continuous-time state equations of\nthe form:\n\n.. math::\n    \\\\dot{\\\\mathbf{x}}_t = \\\\frac{d\\\\mathbf{x}_t}{dt} = \\\\mathbf{Ax}_t + \\\\mathbf{Lw}_t\n\nwhere :math:`\\\\mathbf{A}` and :math:`\\\\mathbf{L}` are **constant** matrices\ncharacterizing the behaviour of the model, and :math:`\\\\mathbf{w}_t` is a\n`white noise <https://en.wikipedia.org/wiki/White_noise#Mathematical_definitions>`_\nwith a `power spectral density <https://en.wikipedia.org/wiki/Spectral_density#Power_spectral_density>`_\n:math:`\\\\sigma_\\\\mathbf{w}^2`.\n\nThe main difference is that :math:`\\\\mathbf{A}` models a set of `linear\ndifferential equations <https://en.wikipedia.org/wiki/Linear_differential_equation>`_,\nand is continuous. :math:`\\\\mathbf{F}` is discrete, and represents a set of\nlinear equations (not differential equations) which transitions :math:`\\\\mathbf{x}_{t-1}`\nto :math:`\\\\mathbf{x}_t` over a discrete time step :math:`\\\\Delta t`.\n\nA common way to obtain :math:`\\\\mathbf{F}` uses the `matrix exponential\n<https://en.wikipedia.org/wiki/Matrix_exponential>`_, which can be expanded\nwith a `Taylor series <https://en.wikipedia.org/wiki/Taylor_series>`_ [Sola]_:\n\n.. math::\n    \\\\mathbf{F} = e^{\\\\mathbf{A}\\\\Delta t} = \\\\mathbf{I} + \\\\mathbf{A}\\\\Delta t + \\\\frac{(\\\\mathbf{A}\\\\Delta t)^2}{2!} + \\\\frac{(\\\\mathbf{A}\\\\Delta t)^3}{3!} + \\\\cdots = \\\\sum_{k=0}^\\\\infty\\\\frac{(\\\\mathbf{A}\\\\Delta t)^k}{k!}\n\nThe main goal is to find an equation that recursively finds the value of\n:math:`\\\\mathbf{x}_t` in terms of :math:`\\\\mathbf{x}_{t-1}`.\n\nKalman Filter\n-------------\n\nThe solution proposed by [Kalman1960]_ models a system with a set of\n:math:`n^{th}`-order differential equations, converts them into an equivalent\nset of first-order differential equations, and puts them into the matrix form\n:math:`\\\\dot{\\\\mathbf{x}}=\\\\mathbf{Ax}`. Once in this form several techniques\nare used to convert these linear differential equations into the recursive\nequation :math:`\\\\mathbf{x}_t = \\\\mathbf{Fx}_{t-1}`.\n\nThe Kalman filter has two steps:\n\n1. The **prediction step** estimates the next state, and its covariance, at\ntime :math:`t` of the system given the previous state at time :math:`t-1`.\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\hat{\\\\mathbf{x}}_t &=& \\\\mathbf{F}\\\\mathbf{x}_{t-1} + \\\\mathbf{Bu}_t \\\\\\\\\n    \\\\hat{\\\\mathbf{P}}_t &=& \\\\mathbf{F}\\\\mathbf{P}_{t-1}\\\\mathbf{F}^T + \\\\mathbf{Q}_t\n    \\\\end{array}\n\n2. The **correction step** rectifies the estimation with a set of measurements\n:math:`\\\\mathbf{z}` at time :math:`t`.\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\mathbf{v}_t &=& \\\\mathbf{z}_t - \\\\mathbf{H}\\\\hat{\\\\mathbf{x}}_t \\\\\\\\\n    \\\\mathbf{S}_t &=& \\\\mathbf{H} \\\\hat{\\\\mathbf{P}}_t \\\\mathbf{H}^T + \\\\mathbf{R} \\\\\\\\\n    \\\\mathbf{K}_t &=& \\\\hat{\\\\mathbf{P}}_t \\\\mathbf{H}^T \\\\mathbf{S}_t^{-1} \\\\\\\\\n    \\\\mathbf{x}_t &=& \\\\hat{\\\\mathbf{x}}_t + \\\\mathbf{K}_t \\\\mathbf{v}_t \\\\\\\\\n    \\\\mathbf{P}_t &=& \\\\hat{\\\\mathbf{P}}_t - \\\\mathbf{K}_t \\\\mathbf{S}_t \\\\mathbf{K}_t^T\n    \\\\end{array}\n\nwhere:\n\n- :math:`\\\\hat{\\\\mathbf{P}}_t\\\\in\\\\mathbb{R}^{n\\\\times n}` is the **Predicted\n  Covariance** of the state before seeing the measurements :math:`\\\\mathbf{z}_t`.\n- :math:`\\\\mathbf{P}_t\\\\in\\\\mathbb{R}^{n\\\\times n}` is the **Estimated\n  Covariance** of the state after seeing the measurements :math:`\\\\mathbf{z}_t`.\n- :math:`\\\\mathbf{u}_t\\\\in\\\\mathbb{R}^k` is a **Control input vector** defining the expected\n  behaviour of the system.\n- :math:`\\\\mathbf{B}\\\\in\\\\mathbb{R}^{n\\\\times k}` is the **Control input model**.\n- :math:`\\\\mathbf{H}\\\\in\\\\mathbb{R}^{m\\\\times n}` is the **Observation model**\n  linking the predicted state and the measurements.\n- :math:`\\\\mathbf{v}_t\\\\in\\\\mathbb{R}^m` is the **Innovation** or **Measurement\n  residual**.\n- :math:`\\\\mathbf{S}_t\\\\in\\\\mathbb{\n... [55887 chars truncated] ...\n-m_xq_z + m_yq_w + m_zq_x & m_xq_y - m_yq_x + m_zq_w &  m_xq_x + m_yq_y + m_zq_z & -m_xq_w - m_yq_z + m_zq_y \\\\\\\\\n            m_xq_y - m_yq_x + m_zq_w & m_xq_z - m_yq_w - m_zq_x &  m_xq_w + m_yq_z - m_zq_y &  m_xq_x + m_yq_y + m_zq_z\n            \\\\end{bmatrix}\n\n        If ``mode`` is equal to ``'refactored'``, the computation is carried\n        out as:\n\n        .. math::\n            \\\\mathbf{H}(\\\\hat{\\\\mathbf{q}}_t) = 2\n            \\\\begin{bmatrix}\n            \\\\mathbf{u}_g & \\\\lfloor\\\\mathbf{u}_g+\\\\hat{q}_w\\\\mathbf{g}\\\\rfloor_\\\\times + (\\\\hat{\\\\mathbf{q}}_v\\\\cdot\\\\mathbf{g})\\\\mathbf{I}_3 - \\\\mathbf{g}\\\\hat{\\\\mathbf{q}}_v^T \\\\\\\\\n            \\\\mathbf{u}_r & \\\\lfloor\\\\mathbf{u}_r+\\\\hat{q}_w\\\\mathbf{r}\\\\rfloor_\\\\times + (\\\\hat{\\\\mathbf{q}}_v\\\\cdot\\\\mathbf{r})\\\\mathbf{I}_3 - \\\\mathbf{r}\\\\hat{\\\\mathbf{q}}_v^T\n            \\\\end{bmatrix}\n\n        .. warning::\n            The refactored mode might lead to slightly different results as it\n            employs more and different operations than the normal mode,\n            originated by the nummerical capabilities of the host system.\n\n        Parameters\n        ----------\n        q : numpy.ndarray\n            Predicted state estimate.\n        mode : str, default: ``'normal'``\n            Computation mode for Observation matrix. Options are: ``'normal'``,\n            or ``'refactored'``.\n\n        Returns\n        -------\n        H : numpy.ndarray\n            Jacobian of observations.\n        \"\"\"\n        if mode.lower() not in ['normal', 'refactored']:\n            raise ValueError(f\"Mode '{mode}' is invalid. Try 'normal' or 'refactored'.\")\n        qw, qx, qy, qz = q\n        if mode.lower() == 'refactored':\n            t = skew(self.a_ref)@q[1:]\n            H = np.c_[t, q[1:]*self.a_ref*np.identity(3) + skew(t + qw*self.a_ref) - np.outer(self.a_ref, q[1:])]\n            if len(self.z) == 6:\n                t = skew(self.m_ref)@q[1:]\n                H_2 = np.c_[t, q[1:]*self.m_ref*np.identity(3) + skew(t + qw*self.m_ref) - np.outer(self.m_ref, q[1:])]\n                H = np.vstack((H, H_2))\n            return 2.0*H\n        v = np.r_[self.a_ref, self.m_ref]\n        H = np.array([[ v[0]*qw + v[1]*qz - v[2]*qy, v[0]*qx + v[1]*qy + v[2]*qz, -v[0]*qy + v[1]*qx - v[2]*qw, -v[0]*qz + v[1]*qw + v[2]*qx],\n                      [-v[0]*qz + v[1]*qw + v[2]*qx, v[0]*qy - v[1]*qx + v[2]*qw,  v[0]*qx + v[1]*qy + v[2]*qz, -v[0]*qw - v[1]*qz + v[2]*qy],\n                      [ v[0]*qy - v[1]*qx + v[2]*qw, v[0]*qz - v[1]*qw - v[2]*qx,  v[0]*qw + v[1]*qz - v[2]*qy,  v[0]*qx + v[1]*qy + v[2]*qz]])\n        if len(self.z) == 6:\n            H_2 = np.array([[ v[3]*qw + v[4]*qz - v[5]*qy, v[3]*qx + v[4]*qy + v[5]*qz, -v[3]*qy + v[4]*qx - v[5]*qw, -v[3]*qz + v[4]*qw + v[5]*qx],\n                            [-v[3]*qz + v[4]*qw + v[5]*qx, v[3]*qy - v[4]*qx + v[5]*qw,  v[3]*qx + v[4]*qy + v[5]*qz, -v[3]*qw - v[4]*qz + v[5]*qy],\n                            [ v[3]*qy - v[4]*qx + v[5]*qw, v[3]*qz - v[4]*qw - v[5]*qx,  v[3]*qw + v[4]*qz - v[5]*qy,  v[3]*qx + v[4]*qy + v[5]*qz]])\n            H = np.vstack((H, H_2))\n        return 2.0*H\n\n    def update(self, q: np.ndarray, gyr: np.ndarray, acc: np.ndarray, mag: np.ndarray = None, dt: float = None) -> np.ndarray:\n        \"\"\"\n        Perform an update of the state.\n\n        Parameters\n        ----------\n        q : numpy.ndarray\n            A-priori orientation as quaternion.\n        gyr : numpy.ndarray\n            Sample of tri-axial Gyroscope in rad/s.\n        acc : numpy.ndarray\n            Sample of tri-axial Accelerometer in m/s^2.\n        mag : numpy.ndarray\n            Sample of tri-axial Magnetometer in nT.\n        dt : float, default: None\n            Time step, in seconds, between consecutive Quaternions.\n\n        Returns\n        -------\n        q : numpy.ndarray\n            Estimated a-posteriori orientation as quaternion.\n\n        \"\"\"\n        _assert_numerical_iterable(q, 'Quaternion')\n        _assert_numerical_iterable(gyr, 'Tri-axial gyroscope sample')\n        _assert_numerical_iterable(acc, 'Tri-axial accelerometer sample')\n        if mag is not None:\n            _assert_numerical_iterable(mag, 'Tri-axial magnetometer sample')\n        dt = self.Dt if dt is None else dt\n        if not np.isclose(np.linalg.norm(q), 1.0):\n            raise ValueError(\"A-priori quaternion must have a norm equal to 1.\")\n        # Current Measurements\n        g = np.copy(gyr)                        # Gyroscope data (control vector)\n        a = np.copy(acc)\n        a_norm = np.linalg.norm(a)\n        if a_norm == 0:\n            return q\n        a /= a_norm\n        self.z = np.copy(a)\n        if mag is not None:\n            m_norm = np.linalg.norm(mag)\n            if m_norm == 0:\n                raise ValueError(\"Invalid geomagnetic field. Its magnitude must be greater than zero.\")\n            self.z = np.r_[a, mag/m_norm]\n        self.R = np.diag(np.repeat(self.noises[1:] if mag is not None else self.noises[1], 3))\n        # ----- Prediction -----\n        q_t = self.f(q, g, dt)                  # Predicted State\n        F   = self.dfdq(g, dt)                  # Linearized Fundamental Matrix\n        W   = 0.5*dt * np.r_[[-q[1:]], q[0]*np.identity(3) + skew(q[1:])]  # Jacobian W = df/d\u03c9\n        Q_t = self.g_noise * W@W.T              # Process Noise Covariance\n        P_t = F@self.P@F.T + Q_t                # Predicted Covariance Matrix\n        # ----- Correction -----\n        y   = self.h(q_t)                       # Expected Measurement function\n        v   = self.z - y                        # Innovation (Measurement Residual)\n        H   = self.dhdq(q_t)                    # Linearized Measurement Matrix\n        S   = H@P_t@H.T + self.R                # Measurement Prediction Covariance\n        K   = P_t@H.T@np.linalg.inv(S)          # Kalman Gain\n        self.P = (np.identity(4) - K@H)@P_t     # Updated Covariance Matrix\n        self.q = q_t + K@v                      # Corrected State\n        self.q /= np.linalg.norm(self.q)\n        return self.q\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me read the full EKF file, particularly the parts I need. Let me get specific sections.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Let me read key portions of the EKF file and other utilities.",
+     "type": "text"
+    },
+    {
+     "id": "call-f461ae25-33d1-4155-8a51-29f949bbf2be",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "grep -n \"def \\|class \\|import \\|self\\.\" ahrs/filters/ekf.py | head -100"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-62698067-48f0-4609-884c-9c538348c059",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "sed -n '280,470p' ahrs/filters/ekf.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-f461ae25-33d1-4155-8a51-29f949bbf2be",
+     "content": "[exit 0]\n827:The modularity of the class allows for scalability in the estimation. It is\n884:import numpy as np\n885:from ..common.orientation import q2R\n886:from ..common.orientation import ecompass\n887:from ..common.orientation import acc2q\n888:from ..common.mathfuncs import cosd\n889:from ..common.mathfuncs import sind\n890:from ..common.mathfuncs import skew\n892:from ..utils.core import _assert_numerical_iterable\n894:class EKF:\n900:    >>> import numpy as np\n901:    >>> from ahrs.filters import EKF\n902:    >>> from ahrs.common.orientation import acc2q\n966:    This class can also differentiate between NED and ENU frames. By default it\n997:    def __init__(self,\n1004:        self.gyr: np.ndarray = gyr\n1005:        self.acc: np.ndarray = acc\n1006:        self.mag: np.ndarray = mag\n1007:        self.frequency: float = frequency\n1008:        self.frame: str = frame                          # Local tangent plane coordinate frame\n1009:        self.Dt: float = kwargs.get('Dt', (1.0/self.frequency) if self.frequency else 0.01)\n1010:        self.q0: np.ndarray = kwargs.get('q0')\n1011:        self.P: np.ndarray = kwargs.get('P', np.identity(4))    # Initial state covariance\n1012:        self.R: np.ndarray = self._set_measurement_noise_covariance(**kwargs)\n1013:        self._set_reference_frames(kwargs.get('magnetic_ref'), self.frame)\n1014:        self._assert_validity_of_inputs()\n1016:        if self.gyr is not None and self.acc is not None:\n1017:            self.Q = self._compute_all(self.frame)\n1019:    def _set_measurement_noise_covariance(self, **kw) -> np.ndarray:\n1027:        self.noises = [kw.get(label, value) for label, value in zip(['var_gyr', 'var_acc', 'var_mag'], default_noises)]\n1028:        self.g_noise, self.a_noise, self.m_noise = self.noises\n1029:        return np.diag(np.repeat(self.noises[1:], 3))\n1031:    def _set_reference_frames(self, mref: float, frame: str = 'NED') -> None:\n1039:            from ..common.constants import MUNICH_LATITUDE, MUNICH_LONGITUDE, MUNICH_HEIGHT\n1040:            from ..utils.wmm import WMM\n1042:            self.m_ref = np.array([wmm.X, wmm.Y, wmm.Z]) if frame.upper() == 'NED' else np.array([wmm.Y, wmm.X, -wmm.Z])\n1047:            self.m_ref = np.array([cd, 0.0, sd]) if frame.upper() == 'NED' else np.array([0.0, cd, -sd])\n1049:            self.m_ref = np.copy(mref)\n1052:        if self.m_ref.ndim != 1:\n1053:            raise ValueError(f\"mref must be given as a 1-dimensional array. Got {self.m_ref.ndim} dimensions instead.\")\n1054:        if self.m_ref.size != 3:\n1055:            raise ValueError(f\"mref must be given as a 1-dimensional array with 3 elements. Got {self.m_ref.size} elements instead.\")\n1056:        for item in self.m_ref:\n1059:        self.m_ref /= np.linalg.norm(self.m_ref)\n1061:        self.a_ref = np.array([0.0, 0.0, 1.0]) if frame.upper() == 'NED' else np.array([0.0, 0.0, -1.0])\n1063:    def _assert_validity_of_inputs(self):\n1066:            if isinstance(self.__getattribute__(item), bool):\n1068:            if not isinstance(self.__getattribute__(item), (int, float)):\n1070:            if self.__getattribute__(item) <= 0.0:\n1073:            if self.__getattribute__(item) is not None:\n1074:                if isinstance(self.__getattribute__(item), bool):\n1076:                if not isinstance(self.__getattribute__(item), (list, tuple, np.ndarray)):\n1077:                    raise TypeError(f\"Parameter '{item}' is not an array. Got {type(self.__getattribute__(item))}.\")\n1078:                self.__setattr__(item, np.copy(self.__getattribute__(item)))\n1079:        if self.q0 is not None:\n1080:            if self.q0.shape != (4,):\n1081:                raise ValueError(f\"Parameter 'q0' must be an array of shape (4,). It is {self.q0.shape}.\")\n1082:            if not np.allclose(np.linalg.norm(self.q0), 1.0):\n1083:                raise ValueError(f\"Parameter 'q0' must be a versor (norm equal to 1.0). Its norm is equal to {np.linalg.norm(self.q0)}.\")\n1085:            if self.__getattribute__(item).ndim != 2:\n1087:            m, n = self.__getattribute__(item).shape\n1091:    def _compute_all(self, frame: str) -> np.ndarray:\n1105:        _assert_numerical_iterable(self.gyr, 'Angular velocity vector')\n1106:        _assert_numerical_iterable(self.acc, 'Gravitational acceleration vector')\n1107:        self.gyr = np.copy(self.gyr)\n1108:        self.acc = np.copy(self.acc)\n1109:        if self.acc.shape != self.gyr.shape:\n1111:        num_samples = len(self.acc)\n1113:        Q[0] = self.q0\n1114:        if self.mag is not None:\n1116:            _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n1117:            self.mag = np.copy(self.mag)\n1118:            if self.mag.shape != self.gyr.shape:\n1120:            if self.q0 is None:\n1121:                Q[0] = ecompass(self.acc[0], self.mag[0], frame=frame, representation='quaternion')\n1125:                Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t], self.mag[t])\n1128:        if self.q0 is None:\n1129:            Q[0] = acc2q(self.acc[0])\n1133:            Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t])\n1136:    def Omega(self, x: np.ndarray) -> np.ndarray:\n1174:    def f(self, q: np.ndarray, omega: np.ndarray, dt: float) -> np.ndarray:\n1201:        Omega_t = self.Omega(omega)\n1204:    def dfdq(self, omega: np.ndarray, dt: float) -> np.ndarray:\n1230:        return np.identity(4) + self.Omega(x)\n1232:    def h(self, q: np.ndarray) -> np.ndarray:\n1272:        if len(self.z) < 4:\n1273:            return C @ self.a_ref\n1274:        return np.r_[C @ self.a_ref, C @ self.m_ref]\n1276:    def dhdq(self, q: np.ndarray, mode: str = 'normal') -> np.ndarray:\n1337:            t = skew(self.a_ref)@q[1:]\n1338:            H = np.c_[t, q[1:]*self.a_ref*np.identity(3) + skew(t + qw*self.a_ref) - np.outer(self.a_ref, q[1:])]\n1339:            if len(self.z) == 6:\n1340:                t = skew(self.m_ref)@q[1:]\n1341:                H_2 = np.c_[t, q[1:]*self.m_ref*np.identity(3) + skew(t + qw*self.m_ref) - np.outer(self.m_ref, q[1:])]\n1344:        v = np.r_[self.a_ref, self.m_ref]\n1348:        if len(self.z) == 6:\n1355:    def update(self, q: np.ndarray, gyr: np.ndarray, acc: np.ndarray, mag: np.ndarray = None, dt: float = None) -> np.ndarray:\n1383:        dt = self.Dt if dt is None else dt\n1393:        self.z = np.copy(a)\n1398:            self.z = np.r_[a, mag/m_norm]\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-62698067-48f0-4609-884c-9c538348c059",
+     "content": "[exit 0]\nThe expression :math:`\\\\lfloor\\\\mathbf{x}\\\\rfloor_\\\\times` expands a vector\n:math:`\\\\mathbf{x}\\\\in\\\\mathbb{R}^3` into a :math:`3\\\\times 3` `skew-symmetric\nmatrix <https://en.wikipedia.org/wiki/Skew-symmetric_matrix>`_. The large term\ninside the brackets, multiplying :math:`\\\\mathbf{q}_{t-1}`, is an orthogonal\nrotation retaining the normalization of the propagated attitude quaternions,\nand we might be tempted to consider it equal to :math:`\\\\mathbf{F}`, but it is\nnot yet linear, although it is **already discrete**. It must be linearized to\nbe used in the EKF.\n\n**Linearization**\n\n:math:`n^{th}`-order polynomial linearization methods can be built from `Taylor\nseries <https://en.wikipedia.org/wiki/Taylor_series>`_ of\n:math:`\\\\mathbf{q}(t_n+\\\\Delta t)` around the time :math:`t=t_n`:\n\n.. math::\n    \\\\mathbf{q}_t = \\\\mathbf{q}_{t-1} + \\\\dot{\\\\mathbf{q}}_{t-1}\\\\Delta t +\n    \\\\frac{1}{2!}\\\\ddot{\\\\mathbf{q}}_{t-1}\\\\Delta t^2 +\n    \\\\frac{1}{3!}\\\\dddot{\\\\mathbf{q}}_{t-1}\\\\Delta t^3 + \\\\cdots\n\nwhere :math:`\\\\dot{\\\\mathbf{q}}=\\\\frac{d\\\\mathbf{q}}{dt}` is the derivative\nof the quaternion [#]_:\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\dot{\\\\mathbf{q}}\n    &=& \\\\underset{\\\\Delta t\\\\to 0}{\\\\mathrm{lim}} \\\\frac{\\\\mathbf{q}(t+\\\\Delta t) - \\\\mathbf{q}(t)}{\\\\Delta t} \\\\\\\\\n    &=& \\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\mathbf{q}_{t-1} \\\\\\\\\\\\\n    &=& \\\\frac{1}{2}\n    \\\\begin{bmatrix}\n    -\\\\omega_x q_x -\\\\omega_y q_y - \\\\omega_z q_z\\\\\\\\\n    \\\\omega_x q_w + \\\\omega_z q_y - \\\\omega_y q_z\\\\\\\\\n    \\\\omega_y q_w - \\\\omega_z q_x + \\\\omega_x q_z\\\\\\\\\n    \\\\omega_z q_w + \\\\omega_y q_x - \\\\omega_x q_y\n    \\\\end{bmatrix}\n    \\\\end{array}\n\nThe angular rates :math:`\\\\boldsymbol\\\\omega` are measured by the gyroscopes in\nthe local *sensor frame*. Hence, this term describes the evolution of the\norientation with respect to the local frame [Sola]_.\n\nUsing the definition of :math:`\\\\dot{\\\\mathbf{q}}`, the predicted state,\n:math:`\\\\hat{\\\\mathbf{q}}_t` is written as [Wertz]_:\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\hat{\\\\mathbf{q}}_t &=& \\\\Bigg(\\\\mathbf{I}_4 + \\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\Delta t +\n    \\\\frac{1}{2!}\\\\Big(\\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\Delta t\\\\Big)^2 +\n    \\\\frac{1}{3!}\\\\Big(\\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\Delta t\\\\Big)^3 + \\\\cdots\\\\Bigg)\\\\mathbf{q}_{t-1} \\\\\\\\\n    && \\\\qquad{} + \\\\frac{1}{4}\\\\dot{\\\\boldsymbol\\\\Omega}_t\\\\Delta t^2\\\\mathbf{q}_{t-1}\n    + \\\\Big[\\\\frac{1}{12}\\\\dot{\\\\boldsymbol\\\\Omega}_t\\\\boldsymbol\\\\Omega_t\n    + \\\\frac{1}{24}\\\\boldsymbol\\\\Omega_t\\\\dot{\\\\boldsymbol\\\\Omega}_t\n    + \\\\frac{1}{12}\\\\ddot{\\\\boldsymbol\\\\Omega}_t\\\\Big]\\\\Delta t^3\\\\mathbf{q}_{t-1}\n    + \\\\cdots\n    \\\\end{array}\n\nAssuming the angular rate is constant over the period :math:`[t-1, t]`, we have\n:math:`\\\\dot{\\\\boldsymbol\\\\omega}=0`, and we can prescind from the derivatives\nof :math:`\\\\boldsymbol\\\\Omega` reducing the series to:\n\n.. math::\n    \\\\hat{\\\\mathbf{q}}_t = \\\\Bigg(\\\\mathbf{I}_4 + \\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\Delta t +\n    \\\\frac{1}{2!}\\\\Big(\\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\Delta t\\\\Big)^2 +\n    \\\\frac{1}{3!}\\\\Big(\\\\frac{1}{2}\\\\boldsymbol\\\\Omega_t\\\\Delta t\\\\Big)^3 + \\\\cdots\\\\Bigg)\\\\mathbf{q}_{t-1}\n\nNotice the series has the known form of the matrix exponential:\n\n.. math::\n    e^{\\\\frac{\\\\Delta t}{2}\\\\boldsymbol\\\\Omega_t} =\n    \\\\sum_{k=0}^\\\\infty \\\\frac{1}{k!} \\\\Big(\\\\frac{\\\\Delta t}{2}\\\\boldsymbol\\\\Omega_t\\\\Big)^k\n\nThe error of the approximation vanishes rapidly at higher orders, or when the\ntime step :math:`\\\\Delta t \\\\to 0`. The more terms we have, the better our\napproximation becomes, with the downside of a big computational demand.\n\nFor simple architectures (like embedded systems) we can reduce this burden by\ntruncating the series to its second term making it a **First Order EKF** [#]_,\nand achieving fairly good results. Thus, our **process model** shortens to:\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\hat{\\\\mathbf{q}}_t &=& \\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t) \\\\\\\\\n    &=&\\\\Big(\\\\mathbf{I}_4 + \\\\frac{\\\\Delta t}{2}\\\\boldsymbol\\\\Omega_t\\\\Big)\\\\mathbf{q}_{t-1} \\\\\\\\\n    \\\\begin{bmatrix}\\\\hat{q_w} \\\\\\\\ \\\\hat{q_x} \\\\\\\\ \\\\hat{q_y} \\\\\\\\ \\\\hat{q_z}\\\\end{bmatrix}\n    &=&\n    \\\\begin{bmatrix}\n        q_w - \\\\frac{\\\\Delta t}{2} \\\\omega_x q_x - \\\\frac{\\\\Delta t}{2} \\\\omega_y q_y - \\\\frac{\\\\Delta t}{2} \\\\omega_z q_z\\\\\\\\\n        q_x + \\\\frac{\\\\Delta t}{2} \\\\omega_x q_w - \\\\frac{\\\\Delta t}{2} \\\\omega_y q_z + \\\\frac{\\\\Delta t}{2} \\\\omega_z q_y\\\\\\\\\n        q_y + \\\\frac{\\\\Delta t}{2} \\\\omega_x q_z + \\\\frac{\\\\Delta t}{2} \\\\omega_y q_w - \\\\frac{\\\\Delta t}{2} \\\\omega_z q_x\\\\\\\\\n        q_z - \\\\frac{\\\\Delta t}{2} \\\\omega_x q_y + \\\\frac{\\\\Delta t}{2} \\\\omega_y q_x + \\\\frac{\\\\Delta t}{2} \\\\omega_z q_w\n    \\\\end{bmatrix}\n    \\\\end{array}\n\nAnd now, we simply compute :math:`\\\\mathbf{F}` as [#]_:\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\mathbf{F}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)\n    &=& \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial\\\\mathbf{q}} \\\\\\\\\n    &=&\\\\begin{bmatrix}\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial q_w} &\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial q_x} &\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial q_y} &\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial q_z}\n    \\\\end{bmatrix} \\\\\\\\ &=&\n    \\\\begin{bmatrix}\n        1 & - \\\\frac{\\\\Delta t}{2} \\\\omega_x & - \\\\frac{\\\\Delta t}{2} \\\\omega_y & - \\\\frac{\\\\Delta t}{2} \\\\omega_z\\\\\\\\\n        \\\\frac{\\\\Delta t}{2} \\\\omega_x & 1 & \\\\frac{\\\\Delta t}{2} \\\\omega_z & - \\\\frac{\\\\Delta t}{2} \\\\omega_y\\\\\\\\\n        \\\\frac{\\\\Delta t}{2} \\\\omega_y & - \\\\frac{\\\\Delta t}{2} \\\\omega_z & 1 & \\\\frac{\\\\Delta t}{2} \\\\omega_x\\\\\\\\\n        \\\\frac{\\\\Delta t}{2} \\\\omega_z & \\\\frac{\\\\Delta t}{2} \\\\omega_y & - \\\\frac{\\\\Delta t}{2} \\\\omega_x & 1\n    \\\\end{bmatrix}\n    \\\\end{array}\n\n**Process Noise Covariance**\n\nPer definition, the predicted error state covariance is calculated as:\n\n.. math::\n    \\\\hat{\\\\mathbf{P}}_t = \\\\mathbf{F}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)\\\\mathbf{P}_{t-1}\\\\mathbf{F}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)^T + \\\\mathbf{Q}_t\n\nWe already know how to compute :math:`\\\\mathbf{F}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)`,\nbut we still need to compute the *Process Noise Covariance Matrix*\n:math:`\\\\mathbf{Q}_t`.\n\nThe noise at the prediction step lies mainy in the control input. Consequently,\n:math:`\\\\mathbf{Q}_t` is derived mainly from the gyroscope.\n\nWe define :math:`\\\\boldsymbol\\\\sigma_\\\\boldsymbol\\\\omega^2=\n\\\\begin{bmatrix}\\\\sigma_{\\\\omega x}^2 & \\\\sigma_{\\\\omega y}^2 & \\\\sigma_{\\\\omega z}^2\\\\end{bmatrix}^T`\nas the `spectral density <https://en.wikipedia.org/wiki/Noise_spectral_density>`_\nof the gyroscopic noises on each axis, whose `standard deviation\n<https://en.wikipedia.org/wiki/Standard_deviation>`_,\n:math:`\\\\boldsymbol\\\\sigma_\\\\boldsymbol\\\\omega`, is specified as a scalar in\n*rad/s*.\n\nWithout boring too much into `DSP <https://en.wikipedia.org/wiki/Digital_signal_processing>`_\nanalysis, we can frankly say that the smaller the spectral density of a sensor\nis, the less noisy its signals are, and we would tend to trust its readings a\nbit more. Normally, these noises can be found already in the datasheets\nprovided by the sensor manufacturers.\n\nTaking for granted that the gyroscope is the same kind on its axes with the\nmanufacturer guaranteeing perfect orthogonality and uncorrelation between them,\nwe build the *spectral noise covariance matrix* as:\n\n.. math::\n    \\\\boldsymbol\\\\Sigma_\\\\boldsymbol\\\\omega =\n    \\\\begin{bmatrix}\n    \\\\sigma_{\\\\boldsymbol\\\\omega x}^2 & 0 & 0 \\\\\\\\\n    0 & \\\\sigma_{\\\\boldsymbol\\\\omega y}^2 & 0 \\\\\\\\\n    0 & 0 & \\\\sigma_{\\\\boldsymbol\\\\omega z}^2\n    \\\\end{bmatrix}\n\nThe easiest solution is to assume that this noise is consistent, and our\nprocess noise covariance would simply be :math:`\\\\mathbf{Q}_t =\n\\\\boldsymbol\\\\Sigma_\\\\boldsymbol\\\\omega`, but in a real system this covariance\nchanges depending on the angular velocity, so it will need to be recomputed for\nevery prediction.\n\nWe need to know how much noise is added to the system over a discrete interval\n:math:`\\\\Delta t` and, therefore, we integrate the process noise over the\ninterval :math:`[0, \\\\Delta t]`\n\n.. math::\n    \\\\mathbf{Q}_t = \\\\int_0^{\\\\Delta t} e^{\\\\mathbf{A}_t} \\\\boldsymbol\\\\Sigma_\\\\boldsymbol\\\\omega e^{\\\\mathbf{A}_t^T} dt\n\nAs we have seen, the matrix exponentials tend to be computationally demanding,\nso, we opt to use the Jacobian of the prediction, but with respect to the\nangular rate:\n\n.. math::\n    \\\\begin{array}{rcl}\n    \\\\mathbf{W}_t &=& \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial\\\\boldsymbol\\\\omega} \\\\\\\\\n    &=& \\\\begin{bmatrix}\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial\\\\omega_x} &\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial\\\\omega_y} &\n    \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t)}{\\\\partial\\\\omega_z}\n    \\\\end{bmatrix} \\\\\\\\\n    &=& \\\\frac{\\\\Delta t}{2}\n    \\\\begin{bmatrix}\n    -q_x & -q_y & -q_z \\\\\\\\\n    q_w & -q_z & q_y \\\\\\\\\n    q_z & q_w & -q_x \\\\\\\\\n    -q_y & q_x & q_w\n    \\\\end{bmatrix}\n    \\\\end{array}\n\nNotice this Jacobian is very similar to :math:`\\\\mathbf{F}`, but this one has\npartial derivatives with respect to :math:`\\\\boldsymbol\\\\omega`. Having the\nnoise values and the Jacobian :math:`\\\\mathbf{W}_t`, the Process Noise\nCovariance is computed at each time :math:`t` with:\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let's look at the EKF class main parts in detail (lines 884-1160).",
+     "type": "thinking"
+    },
+    {
+     "id": "call-5a432965-2672-4010-bb01-20d443e1cdbf",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/filters/ekf.py",
+      "start_line": 884,
+      "end_line": 1280
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-5a432965-2672-4010-bb01-20d443e1cdbf",
+     "content": "  884  import numpy as np\n  885  from ..common.orientation import q2R\n  886  from ..common.orientation import ecompass\n  887  from ..common.orientation import acc2q\n  888  from ..common.mathfuncs import cosd\n  889  from ..common.mathfuncs import sind\n  890  from ..common.mathfuncs import skew\n  891  \n  892  from ..utils.core import _assert_numerical_iterable\n  893  \n  894  class EKF:\n  895      \"\"\"\n  896      Extended Kalman Filter to estimate orientation as Quaternion.\n  897  \n  898      Examples\n  899      --------\n  900      >>> import numpy as np\n  901      >>> from ahrs.filters import EKF\n  902      >>> from ahrs.common.orientation import acc2q\n  903      >>> ekf = EKF()\n  904      >>> num_samples = 1000              # Assuming sensors have 1000 samples each\n  905      >>> Q = np.zeros((num_samples, 4))  # Allocate array for quaternions\n  906      >>> Q[0] = acc2q(acc_data[0])       # First sample of tri-axial accelerometer\n  907      >>> for t in range(1, num_samples):\n  908      ...     Q[t] = ekf.update(Q[t-1], gyr_data[t], acc_data[t])\n  909  \n  910      The estimation is simplified by giving the sensor values at the\n  911      construction of the EKF object. This will perform all steps above and store\n  912      the estimated orientations, as quaternions, in the attribute ``Q``.\n  913  \n  914      >>> ekf = EKF(gyr=gyr_data, acc=acc_data)\n  915      >>> ekf.Q.shape\n  916      (1000, 4)\n  917  \n  918      In this case, the measurement vector, set in the attribute ``z``, is equal\n  919      to the measurements of the accelerometer. If extra information from a\n  920      magnetometer is available, it will also be considered to estimate the\n  921      attitude.\n  922  \n  923      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data)\n  924      >>> ekf.Q.shape\n  925      (1000, 4)\n  926  \n  927      For this case, the measurement vector contains the accelerometer and\n  928      magnetometer measurements together: ``z = [acc_data, mag_data]`` at each\n  929      time :math:`t`.\n  930  \n  931      The most common sampling frequency is 100 Hz, which is used in the filter.\n  932      If that is different in the given sensor data, it can be changed too.\n  933  \n  934      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, frequency=200.0)\n  935  \n  936      Normally, when using the magnetic data, a referencial magnetic field must\n  937      be given. This filter computes the local magnetic field in Munich, Germany,\n  938      but it can also be set to a different reference with the parameter\n  939      ``mag_ref``.\n  940  \n  941      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, magnetic_ref=[17.06, 0.78, 34.39])\n  942  \n  943      If the full referencial vector is not available, the magnetic dip angle, in\n  944      degrees, can be also used.\n  945  \n  946      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, magnetic_ref=60.0)\n  947  \n  948      The initial quaternion is estimated with the first observations of the\n  949      tri-axial accelerometers and magnetometers, but it can also be given\n  950      directly in the parameter ``q0``.\n  951  \n  952      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, q0=[0.7071, 0.0, -0.7071, 0.0])\n  953  \n  954      Measurement noise variances must be set from each sensor, so that the\n  955      Process and Measurement Covariance Matrix can be built. They are set in an\n  956      array equal to ``[0.3**2, 0.5**2, 0.8**2]`` for the gyroscope,\n  957      accelerometer and magnetometer, respectively. If a different set of noise\n  958      variances is used, they can be set with the parameter ``noises``:\n  959  \n  960      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, noises=[0.1**2, 0.3**2, 0.5**2])\n  961  \n  962      or the individual variances can be set separately too:\n  963  \n  964      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, var_acc=0.3**2)\n  965  \n  966      This class can also differentiate between NED and ENU frames. By default it\n  967      estimates the orientations using the NED frame, but ENU is used if set in\n  968      its parameter:\n  969  \n  970      >>> ekf = EKF(gyr=gyr_data, acc=acc_data, mag=mag_data, frame='ENU')\n  971  \n  972      Parameters\n  973      ----------\n  974      gyr : numpy.ndarray, default: None\n  975          N-by-3 array with measurements of angular velocity in rad/s\n  976      acc : numpy.ndarray, default: None\n  977          N-by-3 array with measurements of acceleration in in m/s^2\n  978      mag : numpy.ndarray, default: None\n  979          N-by-3 array with measurements of magnetic field in nT\n  980      frequency : float, default: 100.0\n  981          Sampling frequency in Herz.\n  982      frame : str, default: 'NED'\n  983          Local tangent plane coordinate frame. Valid options are right-handed\n  984          ``'NED'`` for North-East-Down and ``'ENU'`` for East-North-Up.\n  985      q0 : numpy.ndarray, default: None\n  986          Initial orientation, as a versor (normalized quaternion).\n  987      magnetic_ref : float or numpy.ndarray\n  988          Local magnetic reference.\n  989      noises : numpy.ndarray\n  990          List of noise variances for each type of sensor. Default values:\n  991          ``[0.3**2, 0.5**2, 0.8**2]``.\n  992      Dt : float, default: 0.01\n  993          Sampling step in seconds. Inverse of sampling frequency. NOT required\n  994          if ``frequency`` value is given.\n  995  \n  996      \"\"\"\n  997      def __init__(self,\n  998              gyr: np.ndarray = None,\n  999              acc: np.ndarray = None,\n 1000              mag: np.ndarray = None,\n 1001              frequency: float = 100.0,\n 1002              frame: str = 'NED',\n 1003              **kwargs):\n 1004          self.gyr: np.ndarray = gyr\n 1005          self.acc: np.ndarray = acc\n 1006          self.mag: np.ndarray = mag\n 1007          self.frequency: float = frequency\n 1008          self.frame: str = frame                          # Local tangent plane coordinate frame\n 1009          self.Dt: float = kwargs.get('Dt', (1.0/self.frequency) if self.frequency else 0.01)\n 1010          self.q0: np.ndarray = kwargs.get('q0')\n 1011          self.P: np.ndarray = kwargs.get('P', np.identity(4))    # Initial state covariance\n 1012          self.R: np.ndarray = self._set_measurement_noise_covariance(**kwargs)\n 1013          self._set_reference_frames(kwargs.get('magnetic_ref'), self.frame)\n 1014          self._assert_validity_of_inputs()\n 1015          # Process of data is given\n 1016          if self.gyr is not None and self.acc is not None:\n 1017              self.Q = self._compute_all(self.frame)\n 1018  \n 1019      def _set_measurement_noise_covariance(self, **kw) -> np.ndarray:\n 1020          default_noises = kw.get('noises', [0.3**2, 0.5**2, 0.8**2])\n 1021          _assert_numerical_iterable(default_noises, 'Spectral noise variances')\n 1022          default_noises = np.copy(default_noises)\n 1023          if default_noises.ndim != 1:\n 1024              raise ValueError(f\"Spectral noise variances must be given in a 1-dimensional array. Got {default_noises.ndim} dimensions instead.\")\n 1025          if default_noises.size != 3:\n 1026              raise ValueError(f\"Spectral noise variances must be given in a 1-dimensional array with 3 elements. Got {default_noises.size} elements instead.\")\n 1027          self.noises = [kw.get(label, value) for label, value in zip(['var_gyr', 'var_acc', 'var_mag'], default_noises)]\n 1028          self.g_noise, self.a_noise, self.m_noise = self.noises\n 1029          return np.diag(np.repeat(self.noises[1:], 3))\n 1030  \n 1031      def _set_reference_frames(self, mref: float, frame: str = 'NED') -> None:\n 1032          if not isinstance(frame, str):\n 1033              raise TypeError(f\"Parameter 'frame' must be a string. Got {type(frame)}.\")\n 1034          if frame.upper() not in ['NED', 'ENU']:\n 1035              raise ValueError(f\"Invalid frame '{frame}'. Try 'NED' or 'ENU'\")\n 1036          # Magnetic Reference Vector\n 1037          if mref is None:\n 1038              # Local magnetic reference of Munich, Germany\n 1039              from ..common.constants import MUNICH_LATITUDE, MUNICH_LONGITUDE, MUNICH_HEIGHT\n 1040              from ..utils.wmm import WMM\n 1041              wmm = WMM(latitude=MUNICH_LATITUDE, longitude=MUNICH_LONGITUDE, height=MUNICH_HEIGHT)\n 1042              self.m_ref = np.array([wmm.X, wmm.Y, wmm.Z]) if frame.upper() == 'NED' else np.array([wmm.Y, wmm.X, -wmm.Z])\n 1043          elif isinstance(mref, bool):\n 1044              raise TypeError(\"Invalid magnetic reference. Try a float or a numpy.ndarray.\")\n 1045          elif isinstance(mref, (int, float)):\n 1046              cd, sd = cosd(mref), sind(mref)\n 1047              self.m_ref = np.array([cd, 0.0, sd]) if frame.upper() == 'NED' else np.array([0.0, cd, -sd])\n 1048          elif isinstance(mref, (list, tuple, np.ndarray)):\n 1049              self.m_ref = np.copy(mref)\n 1050          else:\n 1051              raise TypeError(f\"mref must be given as a float, list, tuple or NumPy array. Got {type(mref)}\")\n 1052          if self.m_ref.ndim != 1:\n 1053              raise ValueError(f\"mref must be given as a 1-dimensional array. Got {self.m_ref.ndim} dimensions instead.\")\n 1054          if self.m_ref.size != 3:\n 1055              raise ValueError(f\"mref must be given as a 1-dimensional array with 3 elements. Got {self.m_ref.size} elements instead.\")\n 1056          for item in self.m_ref:\n 1057              if not isinstance(item, (int, float)):\n 1058                  raise TypeError(f\"mref must be given as a 1-dimensional array of floats. Got {type(item)} instead.\")\n 1059          self.m_ref /= np.linalg.norm(self.m_ref)\n 1060          # Gravitational Reference Vector\n 1061          self.a_ref = np.array([0.0, 0.0, 1.0]) if frame.upper() == 'NED' else np.array([0.0, 0.0, -1.0])\n 1062  \n 1063      def _assert_validity_of_inputs(self):\n 1064          \"\"\"Asserts the validity of the inputs.\"\"\"\n 1065          for item in [\"frequency\", \"Dt\"]:\n 1066              if isinstance(self.__getattribute__(item), bool):\n 1067                  raise TypeError(f\"Parameter '{item}' must be numeric.\")\n 1068              if not isinstance(self.__getattribute__(item), (int, float)):\n 1069                  raise TypeError(f\"Parameter '{item}' is not a non-zero number.\")\n 1070              if self.__getattribute__(item) <= 0.0:\n 1071                  raise ValueError(f\"Parameter '{item}' must be a non-zero number.\")\n 1072          for item in ['q0', 'P', 'R']:\n 1073              if self.__getattribute__(item) is not None:\n 1074                  if isinstance(self.__getattribute__(item), bool):\n 1075                      raise TypeError(f\"Parameter '{item}' must be an array of numeric values.\")\n 1076                  if not isinstance(self.__getattribute__(item), (list, tuple, np.ndarray)):\n 1077                      raise TypeError(f\"Parameter '{item}' is not an array. Got {type(self.__getattribute__(item))}.\")\n 1078                  self.__setattr__(item, np.copy(self.__getattribute__(item)))\n 1079          if self.q0 is not None:\n 1080              if self.q0.shape != (4,):\n 1081                  raise ValueError(f\"Parameter 'q0' must be an array of shape (4,). It is {self.q0.shape}.\")\n 1082              if not np.allclose(np.linalg.norm(self.q0), 1.0):\n 1083                  raise ValueError(f\"Parameter 'q0' must be a versor (norm equal to 1.0). Its norm is equal to {np.linalg.norm(self.q0)}.\")\n 1084          for item in ['P', 'R']:\n 1085              if self.__getattribute__(item).ndim != 2:\n 1086                  raise ValueError(f\"Parameter '{item}' must be a 2-dimensional array.\")\n 1087              m, n = self.__getattribute__(item).shape\n 1088              if m != n:\n 1089                  raise ValueError(f\"Parameter '{item}' must be a square matrix. It is {m}x{n}.\")\n 1090  \n 1091      def _compute_all(self, frame: str) -> np.ndarray:\n 1092          \"\"\"\n 1093          Estimate the quaternions given all sensor data.\n 1094  \n 1095          Attributes ``gyr``, ``acc`` MUST contain data. Attribute ``mag`` is\n 1096          optional.\n 1097  \n 1098          Returns\n 1099          -------\n 1100          Q : numpy.ndarray\n 1101              M-by-4 Array with all estimated quaternions, where M is the number\n 1102              of samples.\n 1103  \n 1104          \"\"\"\n 1105          _assert_numerical_iterable(self.gyr, 'Angular velocity vector')\n 1106          _assert_numerical_iterable(self.acc, 'Gravitational acceleration vector')\n 1107          self.gyr = np.copy(self.gyr)\n 1108          self.acc = np.copy(self.acc)\n 1109          if self.acc.shape != self.gyr.shape:\n 1110              raise ValueError(\"acc and gyr are not the same size\")\n 1111          num_samples = len(self.acc)\n 1112          Q = np.zeros((num_samples, 4))\n 1113          Q[0] = self.q0\n 1114          if self.mag is not None:\n 1115              ###### Compute attitude with MARG architecture ######\n 1116              _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n 1117              self.mag = np.copy(self.mag)\n 1118              if self.mag.shape != self.gyr.shape:\n 1119                  raise ValueError(\"mag and gyr are not the same size\")\n 1120              if self.q0 is None:\n 1121                  Q[0] = ecompass(self.acc[0], self.mag[0], frame=frame, representation='quaternion')\n 1122              Q[0] /= np.linalg.norm(Q[0])\n 1123              # EKF Loop over all data\n 1124              for t in range(1, num_samples):\n 1125                  Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t], self.mag[t])\n 1126              return Q\n 1127          ###### Compute attitude with IMU architecture ######\n 1128          if self.q0 is None:\n 1129              Q[0] = acc2q(self.acc[0])\n 1130          Q[0] /= np.linalg.norm(Q[0])\n 1131          # EKF Loop over all data\n 1132          for t in range(1, num_samples):\n 1133              Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t])\n 1134          return Q\n 1135  \n 1136      def Omega(self, x: np.ndarray) -> np.ndarray:\n 1137          \"\"\"\n 1138          Omega operator.\n 1139  \n 1140          Given a vector :math:`\\\\mathbf{x}\\\\in\\\\mathbb{R}^3`, return a\n 1141          :math:`4\\\\times 4` matrix of the form:\n 1142  \n 1143          .. math::\n 1144              \\\\boldsymbol\\\\Omega(\\\\mathbf{x}) =\n 1145              \\\\begin{bmatrix}\n 1146                  0 & -\\\\mathbf{x}^T \\\\\\\\\n 1147                  \\\\mathbf{x} & -\\\\lfloor\\\\mathbf{x}\\\\rfloor_\\\\times\n 1148              \\\\end{bmatrix} =\n 1149              \\\\begin{bmatrix}\n 1150                  0   & -x_1 & -x_2 & -x_3 \\\\\\\\\n 1151                  x_1 &    0 &  x_3 & -x_2 \\\\\\\\\n 1152                  x_2 & -x_3 &    0 &  x_1 \\\\\\\\\n 1153                  x_3 &  x_2 & -x_1 & 0\n 1154              \\\\end{bmatrix}\n 1155  \n 1156          This operator is constantly used at different steps of the EKF.\n 1157  \n 1158          Parameters\n 1159          ----------\n 1160          x : numpy.ndarray\n 1161              Three-dimensional vector.\n 1162  \n 1163          Returns\n 1164          -------\n 1165          Omega : numpy.ndarray\n 1166              Omega matrix.\n 1167          \"\"\"\n 1168          return np.array([\n 1169              [0.0,  -x[0], -x[1], -x[2]],\n 1170              [x[0],   0.0,  x[2], -x[1]],\n 1171              [x[1], -x[2],   0.0,  x[0]],\n 1172              [x[2],  x[1], -x[0],   0.0]])\n 1173  \n 1174      def f(self, q: np.ndarray, omega: np.ndarray, dt: float) -> np.ndarray:\n 1175          \"\"\"\n 1176          Linearized function of Process Model (Prediction.)\n 1177  \n 1178          .. math::\n 1179              \\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\Delta t) = \\\\Big(\\\\mathbf{I}_4 + \\\\frac{\\\\Delta t}{2}\\\\boldsymbol\\\\Omega_t\\\\Big)\\\\mathbf{q}_{t-1} =\n 1180              \\\\begin{bmatrix}\n 1181              q_w - \\\\frac{\\\\Delta t}{2} \\\\omega_x q_x - \\\\frac{\\\\Delta t}{2} \\\\omega_y q_y - \\\\frac{\\\\Delta t}{2} \\\\omega_z q_z\\\\\\\\\n 1182              q_x + \\\\frac{\\\\Delta t}{2} \\\\omega_x q_w - \\\\frac{\\\\Delta t}{2} \\\\omega_y q_z + \\\\frac{\\\\Delta t}{2} \\\\omega_z q_y\\\\\\\\\n 1183              q_y + \\\\frac{\\\\Delta t}{2} \\\\omega_x q_z + \\\\frac{\\\\Delta t}{2} \\\\omega_y q_w - \\\\frac{\\\\Delta t}{2} \\\\omega_z q_x\\\\\\\\\n 1184              q_z - \\\\frac{\\\\Delta t}{2} \\\\omega_x q_y + \\\\frac{\\\\Delta t}{2} \\\\omega_y q_x + \\\\frac{\\\\Delta t}{2} \\\\omega_z q_w\n 1185              \\\\end{bmatrix}\n 1186  \n 1187          Parameters\n 1188          ----------\n 1189          q : numpy.ndarray\n 1190              A-priori quaternion.\n 1191          omega : numpy.ndarray\n 1192              Angular velocity, in rad/s.\n 1193          dt : float\n 1194              Time step, in seconds, between consecutive Quaternions.\n 1195  \n 1196          Returns\n 1197          -------\n 1198          q : numpy.ndarray\n 1199              Linearized estimated quaternion in **Prediction** step.\n 1200          \"\"\"\n 1201          Omega_t = self.Omega(omega)\n 1202          return (np.identity(4) + 0.5*dt*Omega_t) @ q\n 1203  \n 1204      def dfdq(self, omega: np.ndarray, dt: float) -> np.ndarray:\n 1205          \"\"\"\n 1206          Jacobian of linearized predicted state.\n 1207  \n 1208          .. math::\n 1209              \\\\mathbf{F} = \\\\frac{\\\\partial\\\\mathbf{f}(\\\\mathbf{q}_{t-1})}{\\\\partial\\\\mathbf{q}} =\n 1210              \\\\begin{bmatrix}\n 1211              1 & - \\\\frac{\\\\Delta t}{2} \\\\omega_x & - \\\\frac{\\\\Delta t}{2} \\\\omega_y & - \\\\frac{\\\\Delta t}{2} \\\\omega_z\\\\\\\\\n 1212              \\\\frac{\\\\Delta t}{2} \\\\omega_x & 1 & \\\\frac{\\\\Delta t}{2} \\\\omega_z & - \\\\frac{\\\\Delta t}{2} \\\\omega_y\\\\\\\\\n 1213              \\\\frac{\\\\Delta t}{2} \\\\omega_y & - \\\\frac{\\\\Delta t}{2} \\\\omega_z & 1 & \\\\frac{\\\\Delta t}{2} \\\\omega_x\\\\\\\\\n 1214              \\\\frac{\\\\Delta t}{2} \\\\omega_z & \\\\frac{\\\\Delta t}{2} \\\\omega_y & - \\\\frac{\\\\Delta t}{2} \\\\omega_x & 1\n 1215              \\\\end{bmatrix}\n 1216  \n 1217          Parameters\n 1218          ----------\n 1219          omega : numpy.ndarray\n 1220              Angular velocity in rad/s.\n 1221          dt : float\n 1222              Time step, in seconds, between consecutive Quaternions.\n 1223  \n 1224          Returns\n 1225          -------\n 1226          F : numpy.ndarray\n 1227              Jacobian of state.\n 1228          \"\"\"\n 1229          x = 0.5*dt*omega\n 1230          return np.identity(4) + self.Omega(x)\n 1231  \n 1232      def h(self, q: np.ndarray) -> np.ndarray:\n 1233          \"\"\"\n 1234          Measurement Model\n 1235  \n 1236          If only the gravitational acceleration is used to correct the\n 1237          estimation, a vector with 3 elements is used:\n 1238  \n 1239          .. math::\n 1240              \\\\mathbf{h}(\\\\hat{\\\\mathbf{q}}_t) =\n 1241              2 \\\\begin{bmatrix}\n 1242              g_x (q_w^2 + q_x^2 - q_y^2 - q_z^2) + g_y (q_wq_z + q_xq_y) + g_z (q_xq_z - q_wq_y) \\\\\\\\\n 1243              g_x (q_xq_y - q_wq_z) + g_y (q_w^2 - q_x^2 + q_y^2 - q_z^2) + g_z (q_wq_x + q_yq_z) \\\\\\\\\n 1244              g_x (q_wq_y + q_xq_z) + g_y (q_yq_z - q_wq_x) + g_z (q_w^2 - q_x^2 - q_y^2 + q_z^2)\n 1245              \\\\end{bmatrix}\n 1246  \n 1247          If the gravitational acceleration and the geomagnetic field are used,\n 1248          then a vector with 6 elements is used:\n 1249  \n 1250          .. math::\n 1251              \\\\mathbf{h}(\\\\hat{\\\\mathbf{q}}_t) =\n 1252              2 \\\\begin{bmatrix}\n 1253              g_x (q_w^2 + q_x^2 - q_y^2 - q_z^2) + g_y (q_wq_z + q_xq_y) + g_z (q_xq_z - q_wq_y) \\\\\\\\\n 1254              g_x (q_xq_y - q_wq_z) + g_y (q_w^2 - q_x^2 + q_y^2 - q_z^2) + g_z (q_wq_x + q_yq_z) \\\\\\\\\n 1255              g_x (q_wq_y + q_xq_z) + g_y (q_yq_z - q_wq_x) + g_z (q_w^2 - q_x^2 - q_y^2 + q_z^2) \\\\\\\\\n 1256              r_x (q_w^2 + q_x^2 - q_y^2 - q_z^2) + r_y (q_wq_z + q_xq_y) + r_z (q_xq_z - q_wq_y) \\\\\\\\\n 1257              r_x (q_xq_y - q_wq_z) + r_y (q_w^2 - q_x^2 + q_y^2 - q_z^2) + r_z (q_wq_x + q_yq_z) \\\\\\\\\n 1258              r_x (q_wq_y + q_xq_z) + r_y (q_yq_z - q_wq_x) + r\n... [truncated; read a smaller range]",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me read the remaining part of EKF (h, dhdq, update) fully. Let me read lines 1232-1420.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-a908086f-519f-4795-9fae-f453aef898d1",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 1410,
+      "path": "ahrs/filters/ekf.py",
+      "start_line": 1260
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-560e3f0e-09f0-4a30-83d7-4e8fbb7a8a67",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "grep -n \"def _assert_numerical_iterable\" -A 30 ahrs/utils/core.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-a908086f-519f-4795-9fae-f453aef898d1",
+     "content": " 1260  \n 1261          Parameters\n 1262          ----------\n 1263          q : numpy.ndarray\n 1264              Predicted Quaternion.\n 1265  \n 1266          Returns\n 1267          -------\n 1268          numpy.ndarray\n 1269              Expected Measurements.\n 1270          \"\"\"\n 1271          C = q2R(q, version=2).T\n 1272          if len(self.z) < 4:\n 1273              return C @ self.a_ref\n 1274          return np.r_[C @ self.a_ref, C @ self.m_ref]\n 1275  \n 1276      def dhdq(self, q: np.ndarray, mode: str = 'normal') -> np.ndarray:\n 1277          \"\"\"\n 1278          Linearization of observations with Jacobian.\n 1279  \n 1280          If only the gravitational acceleration is used to correct the\n 1281          estimation, a :math:`3\\\\times 4` matrix:\n 1282  \n 1283          .. math::\n 1284              \\\\mathbf{H}(\\\\hat{\\\\mathbf{q}}_t) =\n 1285              2 \\\\begin{bmatrix}\n 1286              g_xq_w + g_yq_z - g_zq_y & g_xq_x + g_yq_y + g_zq_z & -g_xq_y + g_yq_x - g_zq_w & -g_xq_z + g_yq_w + g_zq_x \\\\\\\\\n 1287              -g_xq_z + g_yq_w + g_zq_x & g_xq_y - g_yq_x + g_zq_w &  g_xq_x + g_yq_y + g_zq_z & -g_xq_w - g_yq_z + g_zq_y \\\\\\\\\n 1288              g_xq_y - g_yq_x + g_zq_w & g_xq_z - g_yq_w - g_zq_x &  g_xq_w + g_yq_z - g_zq_y &  g_xq_x + g_yq_y + g_zq_z\n 1289              \\\\end{bmatrix}\n 1290  \n 1291          If the gravitational acceleration and the geomagnetic field are used,\n 1292          then a :math:`6\\\\times 4` matrix is used:\n 1293  \n 1294          .. math::\n 1295              \\\\mathbf{H}(\\\\hat{\\\\mathbf{q}}_t) =\n 1296              2 \\\\begin{bmatrix}\n 1297              g_xq_w + g_yq_z - g_zq_y & g_xq_x + g_yq_y + g_zq_z & -g_xq_y + g_yq_x - g_zq_w & -g_xq_z + g_yq_w + g_zq_x \\\\\\\\\n 1298              -g_xq_z + g_yq_w + g_zq_x & g_xq_y - g_yq_x + g_zq_w &  g_xq_x + g_yq_y + g_zq_z & -g_xq_w - g_yq_z + g_zq_y \\\\\\\\\n 1299              g_xq_y - g_yq_x + g_zq_w & g_xq_z - g_yq_w - g_zq_x &  g_xq_w + g_yq_z - g_zq_y &  g_xq_x + g_yq_y + g_zq_z \\\\\\\\\n 1300              m_xq_w + m_yq_z - m_zq_y & m_xq_x + m_yq_y + m_zq_z & -m_xq_y + m_yq_x - m_zq_w & -m_xq_z + m_yq_w + m_zq_x \\\\\\\\\n 1301              -m_xq_z + m_yq_w + m_zq_x & m_xq_y - m_yq_x + m_zq_w &  m_xq_x + m_yq_y + m_zq_z & -m_xq_w - m_yq_z + m_zq_y \\\\\\\\\n 1302              m_xq_y - m_yq_x + m_zq_w & m_xq_z - m_yq_w - m_zq_x &  m_xq_w + m_yq_z - m_zq_y &  m_xq_x + m_yq_y + m_zq_z\n 1303              \\\\end{bmatrix}\n 1304  \n 1305          If ``mode`` is equal to ``'refactored'``, the computation is carried\n 1306          out as:\n 1307  \n 1308          .. math::\n 1309              \\\\mathbf{H}(\\\\hat{\\\\mathbf{q}}_t) = 2\n 1310              \\\\begin{bmatrix}\n 1311              \\\\mathbf{u}_g & \\\\lfloor\\\\mathbf{u}_g+\\\\hat{q}_w\\\\mathbf{g}\\\\rfloor_\\\\times + (\\\\hat{\\\\mathbf{q}}_v\\\\cdot\\\\mathbf{g})\\\\mathbf{I}_3 - \\\\mathbf{g}\\\\hat{\\\\mathbf{q}}_v^T \\\\\\\\\n 1312              \\\\mathbf{u}_r & \\\\lfloor\\\\mathbf{u}_r+\\\\hat{q}_w\\\\mathbf{r}\\\\rfloor_\\\\times + (\\\\hat{\\\\mathbf{q}}_v\\\\cdot\\\\mathbf{r})\\\\mathbf{I}_3 - \\\\mathbf{r}\\\\hat{\\\\mathbf{q}}_v^T\n 1313              \\\\end{bmatrix}\n 1314  \n 1315          .. warning::\n 1316              The refactored mode might lead to slightly different results as it\n 1317              employs more and different operations than the normal mode,\n 1318              originated by the nummerical capabilities of the host system.\n 1319  \n 1320          Parameters\n 1321          ----------\n 1322          q : numpy.ndarray\n 1323              Predicted state estimate.\n 1324          mode : str, default: ``'normal'``\n 1325              Computation mode for Observation matrix. Options are: ``'normal'``,\n 1326              or ``'refactored'``.\n 1327  \n 1328          Returns\n 1329          -------\n 1330          H : numpy.ndarray\n 1331              Jacobian of observations.\n 1332          \"\"\"\n 1333          if mode.lower() not in ['normal', 'refactored']:\n 1334              raise ValueError(f\"Mode '{mode}' is invalid. Try 'normal' or 'refactored'.\")\n 1335          qw, qx, qy, qz = q\n 1336          if mode.lower() == 'refactored':\n 1337              t = skew(self.a_ref)@q[1:]\n 1338              H = np.c_[t, q[1:]*self.a_ref*np.identity(3) + skew(t + qw*self.a_ref) - np.outer(self.a_ref, q[1:])]\n 1339              if len(self.z) == 6:\n 1340                  t = skew(self.m_ref)@q[1:]\n 1341                  H_2 = np.c_[t, q[1:]*self.m_ref*np.identity(3) + skew(t + qw*self.m_ref) - np.outer(self.m_ref, q[1:])]\n 1342                  H = np.vstack((H, H_2))\n 1343              return 2.0*H\n 1344          v = np.r_[self.a_ref, self.m_ref]\n 1345          H = np.array([[ v[0]*qw + v[1]*qz - v[2]*qy, v[0]*qx + v[1]*qy + v[2]*qz, -v[0]*qy + v[1]*qx - v[2]*qw, -v[0]*qz + v[1]*qw + v[2]*qx],\n 1346                        [-v[0]*qz + v[1]*qw + v[2]*qx, v[0]*qy - v[1]*qx + v[2]*qw,  v[0]*qx + v[1]*qy + v[2]*qz, -v[0]*qw - v[1]*qz + v[2]*qy],\n 1347                        [ v[0]*qy - v[1]*qx + v[2]*qw, v[0]*qz - v[1]*qw - v[2]*qx,  v[0]*qw + v[1]*qz - v[2]*qy,  v[0]*qx + v[1]*qy + v[2]*qz]])\n 1348          if len(self.z) == 6:\n 1349              H_2 = np.array([[ v[3]*qw + v[4]*qz - v[5]*qy, v[3]*qx + v[4]*qy + v[5]*qz, -v[3]*qy + v[4]*qx - v[5]*qw, -v[3]*qz + v[4]*qw + v[5]*qx],\n 1350                              [-v[3]*qz + v[4]*qw + v[5]*qx, v[3]*qy - v[4]*qx + v[5]*qw,  v[3]*qx + v[4]*qy + v[5]*qz, -v[3]*qw - v[4]*qz + v[5]*qy],\n 1351                              [ v[3]*qy - v[4]*qx + v[5]*qw, v[3]*qz - v[4]*qw - v[5]*qx,  v[3]*qw + v[4]*qz - v[5]*qy,  v[3]*qx + v[4]*qy + v[5]*qz]])\n 1352              H = np.vstack((H, H_2))\n 1353          return 2.0*H\n 1354  \n 1355      def update(self, q: np.ndarray, gyr: np.ndarray, acc: np.ndarray, mag: np.ndarray = None, dt: float = None) -> np.ndarray:\n 1356          \"\"\"\n 1357          Perform an update of the state.\n 1358  \n 1359          Parameters\n 1360          ----------\n 1361          q : numpy.ndarray\n 1362              A-priori orientation as quaternion.\n 1363          gyr : numpy.ndarray\n 1364              Sample of tri-axial Gyroscope in rad/s.\n 1365          acc : numpy.ndarray\n 1366              Sample of tri-axial Accelerometer in m/s^2.\n 1367          mag : numpy.ndarray\n 1368              Sample of tri-axial Magnetometer in nT.\n 1369          dt : float, default: None\n 1370              Time step, in seconds, between consecutive Quaternions.\n 1371  \n 1372          Returns\n 1373          -------\n 1374          q : numpy.ndarray\n 1375              Estimated a-posteriori orientation as quaternion.\n 1376  \n 1377          \"\"\"\n 1378          _assert_numerical_iterable(q, 'Quaternion')\n 1379          _assert_numerical_iterable(gyr, 'Tri-axial gyroscope sample')\n 1380          _assert_numerical_iterable(acc, 'Tri-axial accelerometer sample')\n 1381          if mag is not None:\n 1382              _assert_numerical_iterable(mag, 'Tri-axial magnetometer sample')\n 1383          dt = self.Dt if dt is None else dt\n 1384          if not np.isclose(np.linalg.norm(q), 1.0):\n 1385              raise ValueError(\"A-priori quaternion must have a norm equal to 1.\")\n 1386          # Current Measurements\n 1387          g = np.copy(gyr)                        # Gyroscope data (control vector)\n 1388          a = np.copy(acc)\n 1389          a_norm = np.linalg.norm(a)\n 1390          if a_norm == 0:\n 1391              return q\n 1392          a /= a_norm\n 1393          self.z = np.copy(a)\n 1394          if mag is not None:\n 1395              m_norm = np.linalg.norm(mag)\n 1396              if m_norm == 0:\n 1397                  raise ValueError(\"Invalid geomagnetic field. Its magnitude must be greater than zero.\")\n 1398              self.z = np.r_[a, mag/m_norm]\n 1399          self.R = np.diag(np.repeat(self.noises[1:] if mag is not None else self.noises[1], 3))\n 1400          # ----- Prediction -----\n 1401          q_t = self.f(q, g, dt)                  # Predicted State\n 1402          F   = self.dfdq(g, dt)                  # Linearized Fundamental Matrix\n 1403          W   = 0.5*dt * np.r_[[-q[1:]], q[0]*np.identity(3) + skew(q[1:])]  # Jacobian W = df/d\u03c9\n 1404          Q_t = self.g_noise * W@W.T              # Process Noise Covariance\n 1405          P_t = F@self.P@F.T + Q_t                # Predicted Covariance Matrix\n 1406          # ----- Correction -----\n 1407          y   = self.h(q_t)                       # Expected Measurement function\n 1408          v   = self.z - y                        # Innovation (Measurement Residual)\n 1409          H   = self.dhdq(q_t)                    # Linearized Measurement Matrix\n 1410          S   = H@P_t@H.T + self.R                # Measurement Prediction Covariance",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-560e3f0e-09f0-4a30-83d7-4e8fbb7a8a67",
+     "content": "[exit 0]\n26:def _assert_numerical_iterable(item, item_name: str = 'iterable'):\n27-    \"\"\"Assert it is a list, tuple, or numpy array, and that it has numerical values\"\"\"\n28-    _assert_valid_array_type(item, item_name)\n29-    item_copy = np.copy(item)\n30-    if not(item_copy.dtype == np.dtype(int) or item_copy.dtype == np.dtype(float)):\n31-        raise TypeError(f\"{item_name} must have numerical values. Got {item_copy.dtype.name}\")\n32-\n33-def _assert_same_shapes(item1, item2, item_names: list = None) -> None:\n34-    \"\"\"Assert the given items have the same shape\"\"\"\n35-    for item in [item1, item2]:\n36-        if not isinstance(item, (list, tuple, np.ndarray)):\n37-            raise TypeError(f\"{item} must be an array. Got {type(item)}\")\n38-    if item_names is None:\n39-        item_names = ['item1', 'item2']\n40-    item1, item2 = np.copy(item1), np.copy(item2)\n41-    if item1.shape != item2.shape:\n42-        raise ValueError(f\"{item_names[0]} and {item_names[1]} must have the same shape. Got {item1.shape} and {item2.shape}\")\n43-\n44-def _assert_acc_mag_inputs(acc, mag) -> None:\n45-    \"\"\"Assert the given acceleration and magnetic field vectors are valid\"\"\"\n46-    _assert_numerical_iterable(acc, 'Gravitational acceleration vector')\n47-    _assert_numerical_iterable(mag, 'Geomagnetic field vector')\n48-    _assert_same_shapes(acc, mag, ['acc', 'mag'])\n49-\n50-def get_nan_intervals(data: np.ndarray) -> list:\n51-    \"\"\"\n52-    Get indices of NaN samples in data array.\n53-\n54-    Based on an answer by `JonSG\n55-    <https://codereview.stackexchange.com/users/105468/jonsg>`_ in\n56-    `StackExchange <https://codereview.stackexchange.com/a/262803>`_.\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me look at the `_assert_valid_array_type`.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-16e3fbf8-3664-4edc-a25e-068925a0848f",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "sed -n '1,32p' ahrs/utils/core.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-48f3f2d5-7884-4c5d-8819-29d05efd9ada",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "grep -n \"def acc2q\\|def ecompass\\|def q2R\" -A 40 ahrs/common/orientation.py | head -160"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-16e3fbf8-3664-4edc-a25e-068925a0848f",
+     "content": "[exit 0]\n\"\"\"\nContains the core utilities for the proper use of AHRS: assertions, data\nhandling, etc.\n\nThese functions have no other goal in this package than to be used by other\nmodules. They are not meant to be used by the user.\n\nThis module is private. All functions and objects are available in the main\n``ahrs`` namespace, or its corresponding submodule - use that instead.\n\"\"\"\n\nimport numpy as np\n\ndef _assert_list_of_strings(item, item_name: str = 'iterable'):\n    \"\"\"Assert it is a list of strings\"\"\"\n    if not all(isinstance(i, str) for i in item):\n        raise TypeError(f\"{item_name} must be a list of strings.\")\n\ndef _assert_valid_array_type(item, item_name: str = 'iterable'):\n    \"\"\"Assert it is a list, tuple, or numpy array\"\"\"\n    # NOTE: This could be changed to a more pythonic solution looking for the\n    # dunder method __iter__(), but that yields strings too.\n    if not isinstance(item, (list, tuple, np.ndarray)):\n        raise TypeError(f\"{item_name} must be given as an array. Got {type(item)}\")\n\ndef _assert_numerical_iterable(item, item_name: str = 'iterable'):\n    \"\"\"Assert it is a list, tuple, or numpy array, and that it has numerical values\"\"\"\n    _assert_valid_array_type(item, item_name)\n    item_copy = np.copy(item)\n    if not(item_copy.dtype == np.dtype(int) or item_copy.dtype == np.dtype(float)):\n        raise TypeError(f\"{item_name} must have numerical values. Got {item_copy.dtype.name}\")\n\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-48f3f2d5-7884-4c5d-8819-29d05efd9ada",
+     "content": "[exit 0]\n410:def q2R(q: np.ndarray, version: int = 1) -> np.ndarray:\n411-    \"\"\"\n412-    Direction Cosine Matrix from given quaternion.\n413-\n414-    The given unit quaternion :math:`\\\\mathbf{q}` must have the form\n415-    :math:`\\\\mathbf{q} = (q_w, q_x, q_y, q_z)`, where :math:`\\\\mathbf{q}_v = (q_x, q_y, q_z)`\n416-    is the vector part, and :math:`q_w` is the scalar part.\n417-\n418-    Two versions of the DCM can be obtained by setting the ``'version'``\n419-    parameter. The default value is 1, which yields the DCM (a.k.a. rotation\n420-    matrix) :math:`\\\\mathbf{R}` of the form:\n421-\n422-    .. math::\n423-\n424-        \\\\mathbf{R}(\\\\mathbf{q}) =\n425-        \\\\begin{bmatrix}\n426-        1 - 2(q_y^2 + q_z^2) & 2(q_xq_y - q_wq_z) & 2(q_xq_z + q_wq_y) \\\\\\\\\n427-        2(q_xq_y + q_wq_z) & 1 - 2(q_x^2 + q_z^2) & 2(q_yq_z - q_wq_x) \\\\\\\\\n428-        2(q_xq_z - q_wq_y) & 2(q_wq_x + q_yq_z) & 1 - 2(q_x^2 + q_y^2)\n429-        \\\\end{bmatrix}\n430-\n431-    Version 2 yields the DCM of the form:\n432-\n433-    .. math::\n434-\n435-        \\\\mathbf{R}(\\\\mathbf{q}) =\n436-        \\\\begin{bmatrix}\n437-        q_w^2 + q_x^2 - q_y^2 - q_z^2 & 2(q_xq_y - q_wq_z) & 2(q_xq_z + q_wq_y) \\\\\\\\\n438-        2(q_xq_y + q_wq_z) & q_w^2 - q_x^2 + q_y^2 - q_z^2 & 2(q_yq_z - q_wq_x) \\\\\\\\\n439-        2(q_xq_z - q_wq_y) & 2(q_wq_x + q_yq_z) & q_w^2 - q_x^2 - q_y^2 + q_z^2\n440-        \\\\end{bmatrix}\n441-\n442-    The default input is the unit Quaternion :math:`\\\\mathbf{q} = (1, 0, 0, 0)`,\n443-    which produces a :math:`3 \\\\times 3` Identity matrix :math:`\\\\mathbf{I}_3`.\n444-\n445-    .. warning::\n446-\n447-        The input quaternion must be a unit quaternion, i.e.\n448-        :math:`\\\\|\\\\mathbf{q}\\\\| = 1`, otherwise the resulting DCM will not be\n449-        a rotation matrix. Thus, the given quaternion is normalized before the\n450-        DCM is computed.\n--\n891:def ecompass(a: np.ndarray, m: np.ndarray, frame: str = 'ENU', representation: str = 'rotmat') -> np.ndarray:\n892-    \"\"\"\n893-    Orientation from accelerometer and magnetometer readings\n894-\n895-    Parameters\n896-    ----------\n897-    a : numpy.ndarray\n898-        Sample of tri-axial accelerometer, in m/s^2.\n899-    m : numpy.ndarray\n900-        Sample of tri-axial magnetometer, in uT.\n901-    frame : str, default: ``'ENU'``\n902-        Local tangent plane coordinate frame.\n903-    representation : str, default: ``'rotmat'``\n904-        Orientation representation. Options are: ``'rotmat'``, ``'quaternion'``,\n905-        ``'rpy'``, ``'axisangle'``.\n906-\n907-    Returns\n908-    -------\n909-    np.ndarray\n910-        Estimated orientation.\n911-\n912-    Raises\n913-    ------\n914-    TypeError\n915-        When ``a`` or ``m`` is not a numerical array-like object (for example a\n916-        scalar, a boolean, a string, or ``None``), or when ``frame`` or\n917-        ``representation`` is not a string.\n918-    ValueError\n919-        When ``a`` or ``m`` is not a single 3-element vector, or when wrong\n920-        local tangent plane coordinates, or an invalid representation, is\n921-        given.\n922-    \"\"\"\n923-    if not isinstance(frame, str):\n924-        raise TypeError(f\"frame must be a string. Got {type(frame)}\")\n925-    if not isinstance(representation, str):\n926-        raise TypeError(f\"representation must be a string. Got {type(representation)}\")\n927-    if frame.upper() not in ['ENU', 'NED']:\n928-        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n929-    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n930-        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n931-    # Validate types of both vectors before shapes, so a wrong type in either\n--\n1040:def acc2q(a: np.ndarray, return_euler: bool = False) -> np.ndarray:\n1041-    \"\"\"\n1042-    Quaternion from given acceleration.\n1043-\n1044-    Parameters\n1045-    ----------\n1046-    a : numpy.ndarray\n1047-        A sample of 3 orthogonal accelerometers.\n1048-    return_euler : bool, default: False\n1049-        Return pose as Euler angles\n1050-\n1051-    Returns\n1052-    -------\n1053-    pose : numpy.ndarray\n1054-        Quaternion or Euler Angles.\n1055-\n1056-    References\n1057-    ----------\n1058-    .. [1] Michel, T. et al. (2018) Attitude Estimation for Indoor\n1059-           Navigation and Augmented Reality with Smartphones.\n1060-           (http://tyrex.inria.fr/mobile/benchmarks-attitude/)\n1061-           (https://hal.inria.fr/hal-01650142v2/document)\n1062-    .. [2] Zhang, H. et al (2015) Axis-Exchanged Compensation and Gait\n1063-           Parameters Analysis for High Accuracy Indoor Pedestrian Dead Reckoning.\n1064-           (https://www.researchgate.net/publication/282535868_Axis-Exchanged_Compensation_and_Gait_Parameters_Analysis_for_High_Accuracy_Indoor_Pedestrian_Dead_Reckoning)\n1065-    .. [3] Yun, X. et al. (2008) A Simplified Quaternion-Based Algorithm for\n1066-           Orientation Estimation From Earth Gravity and Magnetic Field Measurements.\n1067-           (https://apps.dtic.mil/dtic/tr/fulltext/u2/a601113.pdf)\n1068-    .. [4] Jung, D. et al. Inertial Attitude and Position Reference System\n1069-           Development for a Small UAV.\n1070-           (https://pdfs.semanticscholar.org/fb62/903d8e6c051c8f4780c79b6b18fbd02a0ff9.pdf)\n1071-    .. [5] Bleything, T. How to convert Magnetometer data into Compass Heading.\n1072-           (https://blog.digilentinc.com/how-to-convert-magnetometer-data-into-compass-heading/)\n1073-    .. [6] RT IMU Library. (https://github.com/RTIMULib/RTIMULib2/blob/master/RTIMULib/RTFusion.cpp)\n1074-    .. [7] Janota, A. Improving the Precision and Speed of Euler Angles\n1075-           Computation from Low-Cost Rotation Sensor Data. (https://www.mdpi.com/1424-8220/15/3/7016/pdf)\n1076-    .. [8] Trimpe, S. Accelerometer -based Tilt Estimation of a Rigid Body\n1077-           with only Rotational Degrees of Freedom. 2010.\n1078-           (http://www.idsc.ethz.ch/content/dam/ethz/special-interest/mavt/dynamic-systems-n-control/idsc-dam/Research_DAndrea/Balancing%20Cube/ICRA10_1597_web.pdf)\n1079-\n1080-    \"\"\"\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now I understand the structure. Let me check the `Mathfuncs.skew`. And look at the Sensors class to understand reference data. Let me also check the existing filters __init__.py.\n\nLet me now write the UKF. Let me think about the algorithm carefully.\n\nState: q (4D unit quaternion). P 4x4.\n\nPrediction:\n- Generate sigma points around q_mean with covariance P.\n- For each sigma point, propagate through f(q, omega, dt), renormalize.\n- Compute weighted mean and covariance + process noise.\n\nCorrection:\n- Transform each sigma point (or re-draw sigma points from predicted mean/cov, but standard UKF uses the propagated sigma points transformed through h). Actually the standard UKF transforms sigma points through measurement function after prediction. So we use propagated sigma points X_i, then Z_i = h(X_i).\n- z_pred = sum Wm Z_i\n- S = sum Wc (Z_i - z_pred)(Z_i - z_pred)^T + R\n- Cxz = sum Wc (X_i - x_pred)(Z_i - z_pred)^T\n- K = Cxz @ inv(S)\n- q = x_pred + K(z - z_pred), normalize\n- P = P_pred - K S K^T\n\nSince h is nonlinear and quaternion has sign ambiguity, we need to be careful. The measurement h(q) = C(q)^T @ a_ref where C = q2R(q).T. Hmm, q2R is the rotation from body to nav presumably. Let me check h. In EKF, `C = q2R(q, version=2).T` and returns `C @ self.a_ref`. So h(q) = R(q)^T @ a_ref. This represents the expected measurement in body frame given reference vector in nav frame.\n\nFor the UKF, we compute h at each sigma point directly (no linearization). That's the whole point.\n\nNow sign handling: sigma points may be on opposite hemisphere as mean. Flipping them to same hemisphere as mean is fine for symmetric distribution. Actually for the mean computation we want to handle sign. A common approach: flip sigma points so their scalar/overall dot product with mean is positive. Then weighted sum. Then renormalize.\n\nLet me also handle the \"state\" covariance: The covariance is computed in the ambient 4D space around the mean quaternion. Since sigma points are all in same hemisphere, subtracting x_mean works.\n\nNow let me think about the sigma point generation:\nn = 4\nalpha = 1.0, beta = 2.0, kappa = 0.0 maybe. lambda = alpha^2 (n + kappa) - n = 1*(4+0)-4 = 0. Then n+lambda = 4. Wm[0] = lambda/(n+lambda) = 0. Wc[0] = 0 + (1 - 1 + 2) = 2. Others = 1/(2*4) = 0.125. Sum of others = 8*0.125 = 1.0. Good.\n\nBut with lambda=0, the mean sigma point has weight 0. Sigma spread = sqrt(n+lambda)*chol(P) = 2*chol(P). Fine.\n\nActually the typical instruction suggests alpha=1e-3 or 1.0. With alpha=1.0 works. But note Wc[0] = 2 could make S slightly less positive... it's okay.\n\nActually let's use alpha=1e-3 may cause n+lambda tiny for n=4: alpha^2*(n+kappa)-n = 1e-6*4 - 4 \u2248 -4. Negative lambda! That makes n+lambda tiny positive (alpha^2*(n+kappa) = 4e-6). Weights huge, spread tiny. That's problematic but standard. Better use alpha=1.0, kappa=0.0 \u2192 lambda=0. Or kappa = 3-n = -1 \u2192 lambda = alpha^2*(3) - 4 = -1 with alpha=1. Then n+lambda=3. Hmm.\n\nLet me use alpha=1.0, beta=2.0, kappa=0.0. Simple.\n\nActually to be safe with numerical stability, maybe scale: use alpha=0.1? Let's just tune. The problem says reach mean qad < 0.5. EKF ~0.13 IMU, 0.04 MARG. Direct UKF should be comparable.\n\nProcess model f(q, omega, dt) = (I + 0.5*dt*Omega(omega)) @ q. Note EKF uses this linear approximation. Good.\n\nWe need process noise. EKF uses g_noise * W @ W.T where W = 0.5*dt*[...]. We can do similarly per sigma point? Actually process noise added to predicted covariance. We can use Q_t = g_noise * W@W.T computed at the mean q. Mirror EKF.\n\nMeasurement model: h(q). Use q2R(q, version=2).T @ a_ref.\n\nLet me now design the class to mirror EKF structure exactly, including validation.\n\nKey validation: `_compute_all`:\n- `_assert_numerical_iterable(self.gyr, ...)` - raises TypeError for 1.0, \"string\", True, string lists.\n- `_assert_numerical_iterable(self.acc, ...)`\n- `self.gyr = np.copy(self.gyr); self.acc = np.copy(self.acc)`\n- if self.acc.shape != self.gyr.shape: ValueError\n- num_samples = len(self.acc)\n- Q = zeros; Q[0] = q0\n- if mag is not None: `_assert_numerical_iterable(self.mag, ...)`; if mag.shape != gyr.shape: ValueError\n- else acc2q.\n\nNow test cases:\n\ntest_wrong_input_vectors:\n1. gyr=1.0, acc=accel \u2192 constructor: gyr is not None and acc is not None \u2192 _compute_all \u2192 assert gyr fails TypeError. Good.\n2. gyr=\"self.gyroscopes\" \u2192 TypeError. Good.\n3. gyr=True \u2192 TypeError.\n4. acc=1.0 \u2192 TypeError.\n5. acc=\"...\" \u2192 TypeError.\n6. acc=True \u2192 TypeError.\n7. gyr full, acc=1.0, mag=2.0 \u2192 acc TypeError.\n8. gyr full, acc full, mag=2.0 \u2192 _assert_numerical_iterable(mag) TypeError.\n9. gyr full, acc=1.0, mag=full \u2192 acc TypeError first.\n10. gyr full, acc=\"...\", mag=\"...\" \u2192 acc TypeError.\n11. gyr[0], acc[0], mag=True \u2192 mag TypeError? Wait gyr[0] shape (3,), acc[0] shape (3,), mag=True. `_assert_numerical_iterable(mag)` fails TypeError. Good \u2014 but note we must check mag type before checking shapes? Both shapes are (3,) so no mismatch anyway. Fine.\n12. gyr full, acc=True, mag=[1,2,3] \u2192 acc TypeError.\n13. gyr[:2], acc full, mag full \u2192 ValueError shape. Good.\n14. gyr full, acc=[1.0,2.0,3.0] \u2192 shape (3,) vs (1000,3) \u2192 ValueError.\n15. acc=[1.0,2.0], mag=[2.0,3.0,4.0] \u2192 acc shape (2,) vs gyr (1000,3) \u2192 ValueError. Good.\n16. acc=[1,2,3,4], mag=[2,3,4,5] \u2192 acc shape (4,) vs gyr \u2192 ValueError.\n17. acc=np.zeros(3), mag full \u2192 shape mismatch ValueError.\n18. acc full, mag=np.zeros(3) \u2192 mag shape mismatch ValueError.\n\nWait, but in EKF's _compute_all, order: assert gyr, assert acc, copy, shape check, then if mag: assert mag, copy, shape check. For case 17: acc=np.zeros(3) shape (3,) vs gyr (1000,3) \u2192 shape check raises ValueError before mag. Good. Case 18: acc full matches, then mag=np.zeros(3) \u2192 shape check ValueError. Good.\n\ntest_wrong_input_vector_types:\n1. gyr=['1.0',2.0,3.0], acc=accel[0], mag=mag[0] \u2192 gyr dtype string \u2192 TypeError from _assert_numerical_iterable. Good.\n2. gyr=['1.0','2.0','3.0'] \u2192 TypeError.\n3. gyr=gyr[0], acc=['1.0',2.0,3.0], mag=[2,3,4] \u2192 acc TypeError. Good. But wait, order in _compute_all: assert gyr (fine, shape (3,)), assert acc \u2192 TypeError. Good.\n4. gyr=gyr[0], acc=[1,2,3], mag=['2.0',3,4] \u2192 gyr (3,) acc (3,) shapes match, then mag assert \u2192 TypeError. Good.\n5. gyr[0], acc=['1.0','2.0','3.0'], mag=[2,3,4] \u2192 acc TypeError.\n6. gyr[0], acc=[1,2,3], mag=['2.0','3.0','4.0'] \u2192 mag TypeError.\n\nGreat, all consistent with EKF flow. So keep _compute_all structure identical.\n\nNow, one subtlety: In `update`, EKF calls `_assert_numerical_iterable`. Our UKF update can too.\n\nNow the constructor must not fail if gyr or acc is None (e.g. `UKF()`). Fine.\n\nNow let me write the file. I'll mirror EKF docstrings but concise.\n\nLet me think about the actual algorithm implementation details more concretely.\n\n```python\ndef _sigma_points(self, x, P):\n    n = len(x)\n    try:\n        S = np.linalg.cholesky((n + self.lambda_) * (P + self.jitter*np.identity(n)))\n    except np.linalg.LinAlgError:\n        S = np.linalg.cholesky((n + self.lambda_) * (P + 1e-6*np.identity(n)))\n    # columns\n    X = np.zeros((2*n+1, n))\n    X[0] = x\n    for i in range(n):\n        X[1+i] = x + S[:, i]\n        X[1+n+i] = x - S[:, i]\n    return X\n```\n\nActually let me be careful with the \"jitter\" and lambda scaling.\n\nLet me define n=4, alpha=1.0, beta=2.0, kappa=0.0. lambda_ = alpha^2*(n+kappa) - n = 0. Then n+lambda = 4.\n\nWeights:\nWm = np.full(2n+1, 1/(2(n+lambda)))\nWm[0] = lambda/(n+lambda)\nWc = same, Wc[0] += (1 - alpha^2 + beta)\n\nWith lambda=0: Wm[0]=0, Wc[0]=2.\n\nPropagation:\nX_pred[i] = normalize(f(X[i], omega, dt))\nFlip X_pred to same hemisphere as X_pred[0]. Actually flip relative to previous mean or to X_pred[0]? Better flip to q (previous mean) hemisphere before computing. Hmm. Standard: after propagation, the mean is computed as weighted sum. Let's first flip all propagated points to the hemisphere of the mean point X_pred[0] (which is f(q)). Then compute x_pred = sum Wm[i] X_pred_hat[i], normalize.\n\nFor covariance: dx_i = X_pred_hat[i] - x_pred. But we should also flip dx? Since all on same hemisphere and x_pred near them, subtraction is fine. Actually with lambda=0, mean point weight 0 but still included in sum. Fine.\n\nWait: because q and -q represent same rotation, the propagated sigma points could be on opposite hemisphere. Flipping them to X_pred[0]'s hemisphere makes them consistent. Then weighted sum.\n\nThen covariance P_pred = sum Wc[i] outer(dx_i, dx_i) + Q_t.\n\nBut note: the \"mean\" of quaternions on a hemisphere via simple weighted sum is fine for small deviations.\n\nCorrection:\nZ[i] = h(X_pred_hat[i]) \u2014 measurement function.\nz_pred = sum Wm[i] Z[i] = sum Wc? Use Wm for mean.\ndz_i = Z[i] - z_pred\nS = sum Wc[i] outer(dz_i, dz_i) + R\nCxz = sum Wc[i] outer(dx_i, dz_i)\nK = Cxz @ inv(S)\nq_new = x_pred + K @ (z - z_pred)\nnormalize\nP_new = P_pred - K @ S @ K.T\nsymmetrize.\n\nNow, one concern: the measurement model with magnetic reference. EKF uses self.m_ref computed from WMM by default (Munich), not the measured mag. The problem statement says \"for mag reference use normalized measured mag (first sample) or a default Earth-field ref similar to EKF's m_ref.\" EKF uses WMM default. Let's mirror EKF: use _set_reference_frames with WMM default. That gives good MARG ~0.04. Let's just mirror EKF exactly, so m_ref from WMM. That's easiest and consistent.\n\nActually for the UKF, EKF m_ref from WMM in NED frame corresponds to Munich. The sensor data is synthetic. Let me check what Sensors generates. Let me look at the Sensors class.\n\nActually, since EKF achieves 0.04 MARG with WMM m_ref, using same should work.\n\nBut the problem statement says h(q) = C(q)^T @ a_ref. And self.a_ref = [0,0,1] NED. Using the same h as EKF. Good.\n\nNow regarding measurement noise: default R from _set_measurement_noise_covariance is np.diag(np.repeat(noises[1:], 3)) = diag([0.25]*3) IMU or diag([0.25]*3 + [0.64]*3) MARG. In update EKF sets self.R = diag(repeat(noises[1:] if mag else noises[1], 3)). Mirror.\n\nActually in EKF, `self.R` in __init__ is diag(repeat([0.25,0.64],3)) = 6x6. Then update overrides to 3x3 or 6x6. Fine.\n\nNow process noise: EKF Q_t = g_noise * W@W.T with W = 0.5*dt*[[-q[1:]], q[0]*I3 + skew(q[1:])] (4x3). g_noise = 0.09. Let's mirror that, computed at the previous mean q. Actually we could compute at x_pred. Let's use the mean q.\n\nHmm, the problem says \"process noise ~0.09\". So g_noise default 0.09 (which is 0.3^2). Yes.\n\nLet me verify process noise magnitude. W is 4x3 with entries ~0.5*dt*q ~ 0.5*0.01 = 0.005. W@W.T ~ 2.5e-5 * something. times 0.09 \u2192 tiny. So process noise negligible compared to measurement. Fine.\n\nNow let's consider: Will direct UKF converge well? Let's just implement and test. If qad not < 0.5, tune.\n\nPotential issue: The measurement covariance S = sum Wc dz dz^T + R. Since Wc[0]=2 may be positive/negative issues. Let's ensure S symmetric and positive definite.\n\nActually, a common simpler approach that's very robust: Instead of the full UKF with covariance propagation, we could just do UKF for measurement update with predicted state from f and P from F P F^T + Q (like EKF prediction) \u2014 a \"hybrid\". But the task explicitly asks for unscented transform. Let's do full UKF, but if unstable, fall back.\n\nLet me think whether full UKF will work. The state covariance P starts at identity (4x4). Over time, measurement updates shrink it. Sigma spread with lambda=0: 2*chol(P). So deviations up to 2 sigma in 4D. The quaternion manifold issue: adding a 4-vector to a unit quaternion can produce large non-unit vectors. With P shrinking, fine.\n\nOne concern: The covariance P after update may not be positive definite \u2192 Cholesky fails. Add jitter.\n\nLet me implement and test.\n\nAlso there's an issue that measurement model h depends on self.z length to decide 3 vs 6. In EKF, self.z set in update. In our UKF, we need h to know whether mag is used. We'll set self.z too.\n\nLet me write the code.\n\nAlso note: `q2R(q, version=2).T`. Let's use that.\n\nNow, for the initial quaternion: mirror EKF, Q[0] = ecompass(...) or acc2q. Need to normalize.\n\nLet me also add `_set_measurement_noise_covariance`, `_set_reference_frames`, `_assert_validity_of_inputs` mirroring EKF.\n\nNow about the UKF noise kwargs. The problem says support `q0`, `magnetic_ref`, `noises`, `var_gyr`, `var_acc`, `var_mag`, `Dt`, `P`. Mirror EKF.\n\nLet's write the file now.\n\nLet me also check `skew` signature. It's in mathfuncs. Fine.\n\nLet me look at Sensors class to understand reference vectors and whether mag exists.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-b39efbc0-92ec-40a6-917b-7d0eaca25b7a",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "grep -n \"class Sensors\" -A 60 ahrs/sensors.py | head -90; echo ---; grep -n \"reference_magnetic_vector\\|reference_gravitational_vector\\|def __init__\" ahrs/sensors.py | head"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-7365f77a-126d-4d67-afbc-56018c271301",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "grep -n \"def skew\" -A 15 ahrs/common/mathfuncs.py; echo ---; cat ahrs/filters/__init__.py | head -60"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-b39efbc0-92ec-40a6-917b-7d0eaca25b7a",
+     "content": "[exit 0]\n---\ngrep: ahrs/sensors.py: No such file or directory\ngrep: ahrs/sensors.py: No such file or directory\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-7365f77a-126d-4d67-afbc-56018c271301",
+     "content": "[exit 0]\n77:def skew(x):\n78-    \"\"\"\n79-    Return the 3-by-3 skew-symmetric matrix [Wiki_skew]_ of a 3-element vector x.\n80-\n81-    Parameters\n82-    ----------\n83-    x : array-like\n84-        3-element array with values to be ordered in a skew-symmetric matrix.\n85-\n86-    Returns\n87-    -------\n88-    X : numpy.ndarray\n89-        3-by-3 numpy array of the skew-symmetric matrix.\n90-\n91-    Examples\n92-    --------\n---\n# -*- coding: utf-8 -*-\n\"\"\"\nAttitude Estimators\n===================\n\nThese are the most common attitude filters.\n\n\"\"\"\n\nfrom .angular import AngularRate\nfrom .aqua import AQUA\nfrom .complementary import Complementary\nfrom .davenport import Davenport\nfrom .ekf import EKF\nfrom .famc import FAMC\nfrom .flae import FLAE\nfrom .fourati import Fourati\nfrom .fqa import FQA\nfrom .tilt import Tilt\nfrom .madgwick import Madgwick\nfrom .mahony import Mahony\nfrom .oleq import OLEQ\nfrom .quest import QUEST\nfrom .roleq import ROLEQ\nfrom .saam import SAAM\nfrom .triad import TRIAD\nfrom .fkf import FKF\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me find the Sensors class.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-a2045cb6-7f05-4879-bfc6-9112aa2c5447",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "grep -rn \"class Sensors\" ahrs/; echo ---; python -c \"import ahrs; s=ahrs.Sensors(num_samples=10, in_degrees=False); print(type(s)); print(s.reference_magnetic_vector); print(s.reference_gravitational_vector); print(s.magnetometers.shape)\""
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-a2045cb6-7f05-4879-bfc6-9112aa2c5447",
+     "content": "[exit 0]\nahrs/utils/sensors.py:131:class Sensors:\n---\n<class 'ahrs.utils.sensors.Sensors'>\n[21021.89940406  1697.36509918 44089.31273747]\n[0.         0.         9.80743119]\n(10, 3)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me check the Sensors class to understand reference magnetic vector and how data was generated. The reference mag vector is non-normalized (in nT), with values. The default WMM in EKF uses Munich. Let me check what reference the Sensors uses. Let me look at sensors.py.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-d0cfdb87-b705-47dd-864f-d3d67e355224",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "sed -n '131,230p' ahrs/utils/sensors.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-d0cfdb87-b705-47dd-864f-d3d67e355224",
+     "content": "[exit 0]\nclass Sensors:\n    \"\"\"\n    Generate synthetic sensor data of a hypothetical strapdown inertial\n    navigation system.\n\n    It generates data of a 9-DOF IMU (3-axes gyroscope, 3-axes accelerometer,\n    and 3-axes magnetometer) from a given array of orientations as quaternions.\n\n    The accelerometer data is given as m/s^2, the gyroscope data as deg/s, and\n    the magnetometer data as nT.\n\n    If no quaternions are provided, it generates random angular positions and\n    computes the corresponding quaternions.\n\n    The sensor data can be accessed as attributes of the object. For example,\n    the gyroscope data can be accessed as ``sensors.gyroscopes``.\n\n    Parameters\n    ----------\n    quaternions : ahrs.QuaternionArray, default: None\n        Array of orientations as quaternions.\n    num_samples : int, default: 500\n        Number of samples to generate.\n    freq : float, default: 100.0\n        Sampling frequency, in Hz, of the data.\n    in_degrees : bool, default: True\n        If True, the gyroscope data is generated in degrees per second.\n        Otherwise in radians per second.\n    normalized_mag : bool, default: False\n        If True, the magnetometer data is normalized to unit norm.\n    reference_gravitational_vector : np.ndarray, default: None\n        Reference gravitational vector. If None, it uses the default reference\n        gravitational vector of ``ahrs.utils.WGS()``.\n    reference_magnetic_vector : np.ndarray, default: None\n        Reference magnetic vector. If None, it uses the default reference\n        magnetic vector of ``ahrs.utils.WMM()``.\n    gyr_noise : float\n        Standard deviation of the gyroscope noise. If None given, it is\n        generated from a normal distribution with zero mean. It is then scaled\n        to be in the same units as the gyroscope data.\n    acc_noise : float\n        Standard deviation of the accelerometer noise. If None given, it is\n        generated from a normal distribution with zero mean. It is then scaled\n        to be in the same units as the accelerometer data.\n    mag_noise : float\n        Standard deviation of the magnetometer noise. If None given, it is\n        generated from a normal distribution with zero mean. It is then scaled\n        to be in the same units as the magnetometer data.\n\n    Examples\n    --------\n    >>> sensors = Sensors(num_samples=1000)\n    >>> sensors.gyroscopes.shape\n    (1000, 3)\n    >>> sensors.accelerometers.shape\n    (1000, 3)\n    >>> sensors.magnetometers.shape\n    (1000, 3)\n    >>> sensors.quaternions.shape\n    (1000, 4)\n\n    \"\"\"\n    def __init__(self, quaternions: QuaternionArray = None, num_samples: int = 500, freq: float = SAMPLING_FREQUENCY, **kwargs):\n        self.frequency = freq\n        self.in_degrees = kwargs.get('in_degrees', True)\n        self.normalized_mag = kwargs.get('normalized_mag', False)\n\n        # Reference earth frames\n        self.reference_gravitational_vector = kwargs.get('reference_gravitational_vector', REFERENCE_GRAVITY_VECTOR)\n        self.reference_magnetic_vector = kwargs.get('reference_magnetic_vector', REFERENCE_MAGNETIC_VECTOR)\n\n        # Spectral noise density\n        self.gyr_noise = kwargs.get('gyr_noise', NOISE_SIGMA)\n        self.acc_noise = kwargs.get('acc_noise', ACC_NOISE_STD_DEVIATION)\n        self.mag_noise = kwargs.get('mag_noise', MAG_NOISE_STD_DEVIATION)\n\n        # Orientations as quaternions\n        if quaternions is None:\n            self.num_samples = num_samples\n            # Generate orientations (angular positions)\n            self.ang_pos = random_angpos(num_samples=self.num_samples, span=kwargs.get(\"span\", (-0.5*np.pi, 0.5*np.pi)), max_positions=20)\n            if 'yaw' in kwargs:\n                self.ang_pos[:, 2] = kwargs.get('yaw') * DEG2RAD\n            self.quaternions = QuaternionArray(rpy=self.ang_pos)\n            # Estimate angular velocities\n            self.ang_vel = self.angular_velocities(self.ang_pos, self.frequency)\n        else:\n            # Define angular positions and velocities\n            self.quaternions = QuaternionArray(quaternions)\n            self.num_samples = self.quaternions.shape[0]\n            self.ang_pos = self.quaternions.to_angles()\n            self.ang_vel = np.r_[np.zeros((1, 3)), self.quaternions.angular_velocities(1/self.frequency)]\n        # Rotation Matrices\n        self.rotations = self.quaternions.to_DCM()\n\n        # Set empty arrays\n        self.gyroscopes = None\n        self.accelerometers = np.zeros((self.num_samples, 3))\n        self.magnetometers = np.zeros((self.num_samples, 3))\n        self.magnetometers_nd = np.zeros((self.num_samples, 3))\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "REFERENCE_MAGNETIC_VECTOR is [21021, 1697, 44089]. WMM default gives Munich values. Let me check what EKF uses. The EKF default m_ref from WMM Munich is likely different from REFERENCE_MAGNETIC_VECTOR (at some other lat/lon). Let me check constants and whether MUNICH matches.\n\nActually the reference mag vector of Sensors is probably WMM at some location. Let me just test: EKF gets 0.04 MARG. Let me find out the WMM Munich m_ref.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-4d41d6cf-058f-48d4-9b34-35c73dbf7e19",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && python -c \"\nimport numpy as np, ahrs\nfrom ahrs.common.constants import MUNICH_LATITUDE, MUNICH_LONGITUDE, MUNICH_HEIGHT\nfrom ahrs.utils.wmm import WMM\nwmm=WMM(latitude=MUNICH_LATITUDE, longitude=MUNICH_LONGITUDE, height=MUNICH_HEIGHT)\nprint('munich', wmm.X, wmm.Y, wmm.Z)\nimport ahrs.utils.sensors as S\nprint('refmag', S.REFERENCE_MAGNETIC_VECTOR)\nprint('refgrav', S.REFERENCE_GRAVITY_VECTOR)\n\""
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-4d41d6cf-058f-48d4-9b34-35c73dbf7e19",
+     "content": "[exit 0]\nmunich 21021.899404060194 1697.3650991808486 44089.31273746886\nrefmag [21021.89940406  1697.36509918 44089.31273747]\nrefgrav [0.         0.         9.80743119]\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The reference mag vector equals the Munich WMM. So EKF's m_ref matches. Good. Using EKF's `_set_reference_frames` will give nice results.\n\nNow let me write the file. Let me create a scratch test script first to iterate.\n\nLet me write the UKF class now.\n\nDesign:\n\n```python\n# -*- coding: utf-8 -*-\n\"\"\"\nUnscented Kalman Filter\n=======================\n\n... docstring ...\n\"\"\"\n\nimport numpy as np\nfrom ..common.orientation import q2R\nfrom ..common.orientation import ecompass\nfrom ..common.orientation import acc2q\nfrom ..common.mathfuncs import cosd\nfrom ..common.mathfuncs import sind\nfrom ..common.mathfuncs import skew\n\nfrom ..utils.core import _assert_numerical_iterable\n\n\nclass UKF:\n    def __init__(self, gyr=None, acc=None, mag=None, frequency=100.0, frame='NED', **kwargs):\n        self.gyr = gyr\n        self.acc = acc\n        self.mag = mag\n        self.frequency = frequency\n        self.frame = frame\n        self.Dt = kwargs.get('Dt', (1.0/self.frequency) if self.frequency else 0.01)\n        self.q0 = kwargs.get('q0')\n        self.P = kwargs.get('P', np.identity(4))\n        self.R = self._set_measurement_noise_covariance(**kwargs)\n        self._set_reference_frames(kwargs.get('magnetic_ref'), self.frame)\n        self._assert_validity_of_inputs()\n        # UKF parameters\n        self.n = 4\n        self.alpha = kwargs.get('alpha', 1.0)\n        self.beta = kwargs.get('beta', 2.0)\n        self.kappa = kwargs.get('kappa', 0.0)\n        self.lambda_ = self.alpha**2 * (self.n + self.kappa) - self.n\n        wm = np.full(2*self.n+1, 1.0/(2.0*(self.n+self.lambda_)))\n        wc = np.copy(wm)\n        wm[0] = self.lambda_/(self.n+self.lambda_)\n        wc[0] = self.lambda_/(self.n+self.lambda_) + (1.0 - self.alpha**2 + self.beta)\n        self.Wm = wm\n        self.Wc = wc\n        self.jitter = kwargs.get('jitter', 1e-8)\n        if self.gyr is not None and self.acc is not None:\n            self.Q = self._compute_all(self.frame)\n```\n\nHmm wait, alpha/kappa should be validated maybe. Not needed.\n\nActually with alpha=1, kappa=0, lambda_=0. Cholesky factor = sqrt(n+lambda) = 2. Weights: Wm[0]=0, Wc[0]=2.\n\nLet me double-check the propagated sigma flips. I'll implement helper `_sigma_points(x, P)` returns 2n+1 x n.\n\nNow `_compute_all` - same structure as EKF.\n\n`f(q, omega, dt)`: same as EKF's.\n\n`h(q)`: same as EKF (uses self.z length).\n\n`Omega`: same.\n\n`update(q, gyr, acc, mag=None, dt=None)`:\n```\n_assert_numerical_iterable(...)\ndt = self.Dt if dt is None else dt\nif not np.isclose(np.linalg.norm(q), 1.0): raise ValueError\ng = np.copy(gyr)\na = np.copy(acc)\na_norm = np.linalg.norm(a)\nif a_norm == 0: return q\na /= a_norm\nself.z = np.copy(a)\nif mag is not None:\n    m_norm = np.linalg.norm(mag)\n    if m_norm == 0: raise ValueError(...)\n    self.z = np.r_[a, mag/m_norm]\nself.R = np.diag(np.repeat(self.noises[1:] if mag is not None else self.noises[1], 3))\n# ----- Prediction (Unscented) -----\nX = self._sigma_points(q, self.P)\n# propagate\nXp = np.zeros_like(X)\nfor i in range(X.shape[0]):\n    Xp[i] = self.f(X[i], g, dt)\n    Xp[i] /= np.linalg.norm(Xp[i])\n# flip to same hemisphere as Xp[0]\nfor i in range(X.shape[0]):\n    if np.dot(Xp[i], Xp[0]) < 0:\n        Xp[i] = -Xp[i]\nx_pred = np.sum(self.Wm[:, None]*Xp, axis=0)\nx_pred /= np.linalg.norm(x_pred)\n# covariance\nW = 0.5*dt*np.r_[[-q[1:]], q[0]*np.identity(3) + skew(q[1:])]\nQ_t = self.g_noise * W@W.T\ndx = Xp - x_pred\nP_pred = (self.Wc[:,None,None]*dx[:,:,None]*dx[:,None,:]).sum(axis=0) + Q_t\nP_pred = 0.5*(P_pred+P_pred.T)\n# ----- Correction -----\nZ = np.zeros((X.shape[0], len(self.z)))\nfor i in range(X.shape[0]):\n    Z[i] = self.h(Xp[i])\nz_pred = np.sum(self.Wm[:,None]*Z, axis=0)\ndz = Z - z_pred\nS = (self.Wc[:,None,None]*dz[:,:,None]*dz[:,None,:]).sum(axis=0) + self.R\nS = 0.5*(S+S.T)\nCxz = (self.Wc[:,None,None]*dx[:,:,None]*dz[:,None,:]).sum(axis=0)\nK = Cxz @ np.linalg.inv(S)\nP_new = P_pred - K@S@K.T\nself.P = 0.5*(P_new+P_new.T)\nself.q = x_pred + K@(self.z - z_pred)\nself.q /= np.linalg.norm(self.q)\nreturn self.q\n```\n\nWait careful with einsum broadcasting. `dx[:,:,None]*dx[:,None,:]` gives (K,n,n). Multiply by Wc[:,None,None] then sum axis=0 \u2192 n x n. Good.\n\n`_sigma_points`:\n```\ndef _sigma_points(self, x, P):\n    n = self.n\n    scaled = (n + self.lambda_) * P\n    # jitter for numerical safety\n    try:\n        S = np.linalg.cholesky(scaled + self.jitter*np.identity(n))\n    except np.linalg.LinAlgError:\n        S = np.linalg.cholesky(scaled + 1e-6*np.identity(n))\n    X = np.tile(x, (2*n+1, 1))\n    for i in range(n):\n        X[1+i]   = x + S[:, i]\n        X[1+n+i] = x - S[:, i]\n    return X\n```\n\nHmm, when lambda_=0 and P has negative eigenvalues, cholesky fails. Adding jitter helps. But jitter of 1e-8 before multiply by (n+lambda)=4 \u2192 ~4e-8. Could be too small if P indefinite. Let's use a relative jitter.\n\nActually P should be PSD. But after update P_new = P_pred - K S K^T can have small negative eigenvalues due to numerical error. Adding jitter on the order of 1e-6 should fix. Let's set jitter default 1e-6.\n\nHmm but if P is large-ish identity ~1, 1e-6 negligible. Good.\n\nLet me consider whether direct UKF will give good results. Let me just implement and test.\n\nActually there is a concern: with alpha=1, lambda=0, Wm[0]=0, the predicted mean ignores the central point. dz and dx are all with respect to x_pred. It works.\n\nAnother concern: flipping Xp to Xp[0] hemisphere \u2014 Xp[0] = f(q). The x_pred computed with weights. Fine.\n\nLet me also think about the sigma points generation: X[i] = q \u00b1 2*chol(P)[:,i]. The vector norm of X[i] can be > 1. f(X[i]) then renormalize. This keeps things.\n\nNow, one more thought: the true unscented transform for a 4D quaternion state has an issue since quaternion has only 3 DOF (the norm constraint). But the task explicitly says to do 4-D state. Let's just do it and see.\n\nLet me write the file and a scratch script.\n\nActually, let me reconsider the measurement function. h(q) = C(q)^T @ a_ref where C = q2R(q, version=2).T. So C = R(q), h = R(q) @ a_ref. Wait: In EKF, C = q2R(q, version=2).T, then returns C @ a_ref. So h = R^T @ a_ref.\n\nFor measurement: normalized acc a. So z = a. And h(q) should predict a = R^T @ a_ref? Let's not worry, we mirror EKF exactly. Since EKF works, our measurement update works with same h.\n\nActually the difference: in EKF the update uses `v = self.z - self.h(q_t)`. We use same.\n\nNow let's write.\n\nAlso I want to double check that using WMM default won't error. Fine.\n\nLet me write the file.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Now I understand the structure. Let me create the UKF file.",
+     "type": "text"
+    },
+    {
+     "id": "call-3dc18a59-c396-403d-8f31-e2df16ec07b0",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/filters/ukf.py",
+      "content": "# -*- coding: utf-8 -*-\n\"\"\"\nUnscented Kalman Filter\n=======================\n\nThe Unscented Kalman Filter (UKF) addresses one of the main weaknesses of the\nExtended Kalman Filter: the linearization of the non-linear process and\nmeasurement models [Wan2000]_.\n\nInstead of approximating the non-linear functions with their Jacobians, the UKF\npropagates a small, deterministic set of points, the so-called **sigma points**,\nthrough the true non-linear models. These points are chosen so that their\nweighted mean and covariance reproduce the mean and covariance of the state\ndistribution. This is known as the **Unscented Transform** [Julier1997]_.\n\nThe state of this implementation is the attitude represented as a unit\nquaternion :math:`\\\\mathbf{q}\\\\in\\\\mathbb{R}^4`. The gyroscope readings act as\nthe control input of the process model, while the accelerometer (and optionally\nthe magnetometer) readings conform the measurement model, exactly as in the\nExtended Kalman Filter.\n\nThe process model is the same discrete first order model used by the EKF:\n\n.. math::\n    \\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\boldsymbol\\\\omega_t) =\n    \\\\Big(\\\\mathbf{I}_4 + \\\\frac{\\\\Delta t}{2}\\\\boldsymbol\\\\Omega_t\\\\Big)\n    \\\\mathbf{q}_{t-1}\n\nand the measurement model is:\n\n.. math::\n    \\\\mathbf{h}(\\\\hat{\\\\mathbf{q}}_t) = \\\\mathbf{R}(\\\\hat{\\\\mathbf{q}}_t)^T\n    \\\\mathbf{a}_{ref}\n\nwhich is extended with the magnetic reference vector when magnetometer data is\navailable.\n\nExamples\n--------\n>>> import numpy as np\n>>> from ahrs.filters import UKF\n>>> from ahrs.common.orientation import acc2q\n>>> ukf = UKF()\n>>> num_samples = 1000              # Assuming sensors have 1000 samples each\n>>> Q = np.zeros((num_samples, 4))  # Allocate array for quaternions\n>>> Q[0] = acc2q(acc_data[0])       # First sample of tri-axial accelerometer\n>>> for t in range(1, num_samples):\n...     Q[t] = ukf.update(Q[t-1], gyr_data[t], acc_data[t])\n\nThe estimation is simplified by giving the sensor values at the construction of\nthe UKF object. This will perform all steps above and store the estimated\norientations, as quaternions, in the attribute ``Q``.\n\n>>> ukf = UKF(gyr=gyr_data, acc=acc_data)\n>>> ukf.Q.shape\n(1000, 4)\n\nIf extra information from a magnetometer is available, it will also be\nconsidered to estimate the attitude.\n\n>>> ukf = UKF(gyr=gyr_data, acc=acc_data, mag=mag_data)\n>>> ukf.Q.shape\n(1000, 4)\n\nReferences\n----------\n.. [Wan2000] Wan, E. A., & Van Der Merwe, R. (2000). The unscented Kalman\n    filter for nonlinear systems. In Proceedings of the IEEE Adaptive Systems\n    for Signal Processing, Communications, and Control Symposium (pp. 153-158).\n.. [Julier1997] Julier, S. J., & Uhlmann, J. K. (1997). A New Extension of the\n    Kalman Filter to Nonlinear Systems. In Proc. SPIE 3068, Signal Processing,\n    Sensor Fusion, and Target Recognition VI.\n\nParameters\n----------\ngyr : numpy.ndarray, default: None\n    N-by-3 array with measurements of angular velocity in rad/s.\nacc : numpy.ndarray, default: None\n    N-by-3 array with measurements of acceleration in m/s^2.\nmag : numpy.ndarray, default: None\n    N-by-3 array with measurements of magnetic field in nT.\nfrequency : float, default: 100.0\n    Sampling frequency in Herz.\nframe : str, default: 'NED'\n    Local tangent plane coordinate frame. Valid options are right-handed\n    ``'NED'`` for North-East-Down and ``'ENU'`` for East-North-Up.\nq0 : numpy.ndarray, default: None\n    Initial orientation, as a versor (normalized quaternion).\nmagnetic_ref : float or numpy.ndarray\n    Local magnetic reference.\nnoises : numpy.ndarray\n    List of noise variances for each type of sensor. Default values:\n    ``[0.3**2, 0.5**2, 0.8**2]``.\nDt : float, default: 0.01\n    Sampling step in seconds. Inverse of sampling frequency. NOT required if\n    ``frequency`` value is given.\n\n\"\"\"\nimport numpy as np\nfrom ..common.orientation import q2R\nfrom ..common.orientation import ecompass\nfrom ..common.orientation import acc2q\nfrom ..common.mathfuncs import cosd\nfrom ..common.mathfuncs import sind\nfrom ..common.mathfuncs import skew\n\nfrom ..utils.core import _assert_numerical_iterable\n\n\nclass UKF:\n    \"\"\"\n    Unscented Kalman Filter to estimate orientation as Quaternion.\n\n    Parameters\n    ----------\n    gyr : numpy.ndarray, default: None\n        N-by-3 array with measurements of angular velocity in rad/s.\n    acc : numpy.ndarray, default: None\n        N-by-3 array with measurements of acceleration in m/s^2.\n    mag : numpy.ndarray, default: None\n        N-by-3 array with measurements of magnetic field in nT.\n    frequency : float, default: 100.0\n        Sampling frequency in Herz.\n    frame : str, default: 'NED'\n        Local tangent plane coordinate frame. Valid options are right-handed\n        ``'NED'`` for North-East-Down and ``'ENU'`` for East-North-Up.\n    q0 : numpy.ndarray, default: None\n        Initial orientation, as a versor (normalized quaternion).\n    magnetic_ref : float or numpy.ndarray\n        Local magnetic reference.\n    noises : numpy.ndarray\n        List of noise variances for each type of sensor. Default values:\n        ``[0.3**2, 0.5**2, 0.8**2]``.\n    Dt : float, default: 0.01\n        Sampling step in seconds. Inverse of sampling frequency. NOT required\n        if ``frequency`` value is given.\n\n    \"\"\"\n    def __init__(self,\n            gyr: np.ndarray = None,\n            acc: np.ndarray = None,\n            mag: np.ndarray = None,\n            frequency: float = 100.0,\n            frame: str = 'NED',\n            **kwargs):\n        self.gyr: np.ndarray = gyr\n        self.acc: np.ndarray = acc\n        self.mag: np.ndarray = mag\n        self.frequency: float = frequency\n        self.frame: str = frame                          # Local tangent plane coordinate frame\n        self.Dt: float = kwargs.get('Dt', (1.0/self.frequency) if self.frequency else 0.01)\n        self.q0: np.ndarray = kwargs.get('q0')\n        self.P: np.ndarray = kwargs.get('P', np.identity(4))    # Initial state covariance\n        self.R: np.ndarray = self._set_measurement_noise_covariance(**kwargs)\n        self._set_reference_frames(kwargs.get('magnetic_ref'), self.frame)\n        self._assert_validity_of_inputs()\n        # Parameters of the Unscented Transform\n        self.n: int = kwargs.get('n', 4)                 # State dimension\n        self.alpha: float = kwargs.get('alpha', 1.0)\n        self.beta: float = kwargs.get('beta', 2.0)\n        self.kappa: float = kwargs.get('kappa', 0.0)\n        self._set_weights()\n        # Small value added to the diagonal of the covariance before Cholesky\n        self.jitter: float = kwargs.get('jitter', 1e-6)\n        # Process of data is given\n        if self.gyr is not None and self.acc is not None:\n            self.Q = self._compute_all(self.frame)\n\n    def _set_weights(self) -> None:\n        \"\"\"\n        Set the weights of the Unscented Transform.\n\n        With the default parameters :math:`\\\\alpha=1`, :math:`\\\\beta=2` and\n        :math:`\\\\kappa=0`, the scaling parameter is :math:`\\\\lambda=0`.\n        \"\"\"\n        self.lambda_ = self.alpha**2 * (self.n + self.kappa) - self.n\n        denominator = 2.0 * (self.n + self.lambda_)\n        Wm = np.full(2*self.n + 1, 1.0/denominator)\n        Wc = np.copy(Wm)\n        Wm[0] = self.lambda_ / (self.n + self.lambda_)\n        Wc[0] = Wm[0] + (1.0 - self.alpha**2 + self.beta)\n        self.Wm = Wm\n        self.Wc = Wc\n\n    def _set_measurement_noise_covariance(self, **kw) -> np.ndarray:\n        default_noises = kw.get('noises', [0.3**2, 0.5**2, 0.8**2])\n        _assert_numerical_iterable(default_noises, 'Spectral noise variances')\n        default_noises = np.copy(default_noises)\n        if default_noises.ndim != 1:\n            raise ValueError(f\"Spectral noise variances must be given in a 1-dimensional array. Got {default_noises.ndim} dimensions instead.\")\n        if default_noises.size != 3:\n            raise ValueError(f\"Spectral noise variances must be given in a 1-dimensional array with 3 elements. Got {default_noises.size} elements instead.\")\n        self.noises = [kw.get(label, value) for label, value in zip(['var_gyr', 'var_acc', 'var_mag'], default_noises)]\n        self.g_noise, self.a_noise, self.m_noise = self.noises\n        return np.diag(np.repeat(self.noises[1:], 3))\n\n    def _set_reference_frames(self, mref: float, frame: str = 'NED') -> None:\n        if not isinstance(frame, str):\n            raise TypeError(f\"Parameter 'frame' must be a string. Got {type(frame)}.\")\n        if frame.upper() not in ['NED', 'ENU']:\n            raise ValueError(f\"Invalid frame '{frame}'. Try 'NED' or 'ENU'\")\n        # Magnetic Reference Vector\n        if mref is None:\n            # Local magnetic reference of Munich, Germany\n            from ..common.constants import MUNICH_LATITUDE, MUNICH_LONGITUDE, MUNICH_HEIGHT\n            from ..utils.wmm import WMM\n            wmm = WMM(latitude=MUNICH_LATITUDE, longitude=MUNICH_LONGITUDE, height=MUNICH_HEIGHT)\n            self.m_ref = np.array([wmm.X, wmm.Y, wmm.Z]) if frame.upper() == 'NED' else np.array([wmm.Y, wmm.X, -wmm.Z])\n        elif isinstance(mref, bool):\n            raise TypeError(\"Invalid magnetic reference. Try a float or a numpy.ndarray.\")\n        elif isinstance(mref, (int, float)):\n            cd, sd = cosd(mref), sind(mref)\n            self.m_ref = np.array([cd, 0.0, sd]) if frame.upper() == 'NED' else np.array([0.0, cd, -sd])\n        elif isinstance(mref, (list, tuple, np.ndarray)):\n            self.m_ref = np.copy(mref)\n        else:\n            raise TypeError(f\"mref must be given as a float, list, tuple or NumPy array. Got {type(mref)}\")\n        if self.m_ref.ndim != 1:\n            raise ValueError(f\"mref must be given as a 1-dimensional array. Got {self.m_ref.ndim} dimensions instead.\")\n        if self.m_ref.size != 3:\n            raise ValueError(f\"mref must be given as a 1-dimensional array with 3 elements. Got {self.m_ref.size} elements instead.\")\n        for item in self.m_ref:\n            if not isinstance(item, (int, float)):\n                raise TypeError(f\"mref must be given as a 1-dimensional array of floats. Got {type(item)} instead.\")\n        self.m_ref /= np.linalg.norm(self.m_ref)\n        # Gravitational Reference Vector\n        self.a_ref = np.array([0.0, 0.0, 1.0]) if frame.upper() == 'NED' else np.array([0.0, 0.0, -1.0])\n\n    def _assert_validity_of_inputs(self):\n        \"\"\"Assert the validity of the inputs.\"\"\"\n        for item in [\"frequency\", \"Dt\"]:\n            if isinstance(self.__getattribute__(item), bool):\n                raise TypeError(f\"Parameter '{item}' must be numeric.\")\n            if not isinstance(self.__getattribute__(item), (int, float)):\n                raise TypeError(f\"Parameter '{item}' is not a non-zero number.\")\n            if self.__getattribute__(item) <= 0.0:\n                raise ValueError(f\"Parameter '{item}' must be a non-zero number.\")\n        for item in ['q0', 'P', 'R']:\n            if self.__getattribute__(item) is not None:\n                if isinstance(self.__getattribute__(item), bool):\n                    raise TypeError(f\"Parameter '{item}' must be an array of numeric values.\")\n                if not isinstance(self.__getattribute__(item), (list, tuple, np.ndarray)):\n                    raise TypeError(f\"Parameter '{item}' is not an array. Got {type(self.__getattribute__(item))}.\")\n                self.__setattr__(item, np.copy(self.__getattribute__(item)))\n        if self.q0 is not None:\n            if self.q0.shape != (4,):\n                raise ValueError(f\"Parameter 'q0' must be an array of shape (4,). It is {self.q0.shape}.\")\n            if not np.allclose(np.linalg.norm(self.q0), 1.0):\n                raise ValueError(f\"Parameter 'q0' must be a versor (norm equal to 1.0). Its norm is equal to {np.linalg.norm(self.q0)}.\")\n        for item in ['P', 'R']:\n            if self.__getattribute__(item).ndim != 2:\n                raise ValueError(f\"Parameter '{item}' must be a 2-dimensional array.\")\n            m, n = self.__getattribute__(item).shape\n            if m != n:\n                raise ValueError(f\"Parameter '{item}' must be a square matrix. It is {m}x{n}.\")\n\n    def _compute_all(self, frame: str) -> np.ndarray:\n        \"\"\"\n        Estimate the quaternions given all sensor data.\n\n        Attributes ``gyr``, ``acc`` MUST contain data. Attribute ``mag`` is\n        optional.\n\n        Returns\n        -------\n        Q : numpy.ndarray\n            M-by-4 Array with all estimated quaternions, where M is the number\n            of samples.\n\n        \"\"\"\n        _assert_numerical_iterable(self.gyr, 'Angular velocity vector')\n        _assert_numerical_iterable(self.acc, 'Gravitational acceleration vector')\n        self.gyr = np.copy(self.gyr)\n        self.acc = np.copy(self.acc)\n        if self.acc.shape != self.gyr.shape:\n            raise ValueError(\"acc and gyr are not the same size\")\n        num_samples = len(self.acc)\n        Q = np.zeros((num_samples, 4))\n        Q[0] = self.q0\n        if self.mag is not None:\n            ###### Compute attitude with MARG architecture ######\n            _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n            self.mag = np.copy(self.mag)\n            if self.mag.shape != self.gyr.shape:\n                raise ValueError(\"mag and gyr are not the same size\")\n            if self.q0 is None:\n                Q[0] = ecompass(self.acc[0], self.mag[0], frame=frame, representation='quaternion')\n            Q[0] /= np.linalg.norm(Q[0])\n            # UKF Loop over all data\n            for t in range(1, num_samples):\n                Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t], self.mag[t])\n            return Q\n        ###### Compute attitude with IMU architecture ######\n        if self.q0 is None:\n            Q[0] = acc2q(self.acc[0])\n        Q[0] /= np.linalg.norm(Q[0])\n        # UKF Loop over all data\n        for t in range(1, num_samples):\n            Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t])\n        return Q\n\n    def Omega(self, x: np.ndarray) -> np.ndarray:\n        \"\"\"\n        Omega operator.\n\n        Given a vector :math:`\\\\mathbf{x}\\\\in\\\\mathbb{R}^3`, return a\n        :math:`4\\\\times 4` matrix of the form:\n\n        .. math::\n            \\\\boldsymbol\\\\Omega(\\\\mathbf{x}) =\n            \\\\begin{bmatrix}\n                0 & -\\\\mathbf{x}^T \\\\\\\\\n                \\\\mathbf{x} & -\\\\lfloor\\\\mathbf{x}\\\\rfloor_\\\\times\n            \\\\end{bmatrix}\n\n        Parameters\n        ----------\n        x : numpy.ndarray\n            Three-dimensional vector.\n\n        Returns\n        -------\n        Omega : numpy.ndarray\n            Omega matrix.\n\n        \"\"\"\n        return np.array([\n            [0.0,  -x[0], -x[1], -x[2]],\n            [x[0],   0.0,  x[2], -x[1]],\n            [x[1], -x[2],   0.0,  x[0]],\n            [x[2],  x[1], -x[0],   0.0]])\n\n    def f(self, q: np.ndarray, omega: np.ndarray, dt: float) -> np.ndarray:\n        \"\"\"\n        Process model (Prediction).\n\n        .. math::\n            \\\\mathbf{f}(\\\\mathbf{q}_{t-1}, \\\\Delta t) =\n            \\\\Big(\\\\mathbf{I}_4 + \\\\frac{\\\\Delta t}{2}\\\\boldsymbol\\\\Omega_t\\\\Big)\n            \\\\mathbf{q}_{t-1}\n\n        Parameters\n        ----------\n        q : numpy.ndarray\n            A-priori quaternion.\n        omega : numpy.ndarray\n            Angular velocity, in rad/s.\n        dt : float\n            Time step, in seconds, between consecutive Quaternions.\n\n        Returns\n        -------\n        q : numpy.ndarray\n            Estimated quaternion in **Prediction** step.\n\n        \"\"\"\n        Omega_t = self.Omega(omega)\n        return (np.identity(4) + 0.5*dt*Omega_t) @ q\n\n    def h(self, q: np.ndarray) -> np.ndarray:\n        \"\"\"\n        Measurement Model.\n\n        If only the gravitational acceleration is used to correct the\n        estimation, a vector with 3 elements is returned. Otherwise a vector\n        with 6 elements is used, including the geomagnetic field.\n\n        Parameters\n        ----------\n        q : numpy.ndarray\n            Predicted Quaternion.\n\n        Returns\n        -------\n        numpy.ndarray\n            Expected Measurements.\n\n        \"\"\"\n        C = q2R(q, version=2).T\n        if len(self.z) < 4:\n            return C @ self.a_ref\n        return np.r_[C @ self.a_ref, C @ self.m_ref]\n\n    def _sigma_points(self, x: np.ndarray, P: np.ndarray) -> np.ndarray:\n        \"\"\"\n        Compute the sigma points around a given state and covariance.\n\n        The sigma points are distributed around ``x`` at a distance given by\n        the columns of the lower Cholesky factor of\n        :math:`(n+\\\\lambda)\\\\mathbf{P}`.\n\n        Parameters\n        ----------\n        x : numpy.ndarray\n            State around which the sigma points are spread.\n        P : numpy.ndarray\n            Covariance matrix of the state.\n\n        Returns\n        -------\n        X : numpy.ndarray\n            (2n+1)-by-n array with the sigma points.\n\n        \"\"\"\n        n = self.n\n        scaled = (n + self.lambda_) * P\n        # Numerical safety: if the covariance lost its positive definiteness\n        # due to round-off, add a small jitter to its diagonal.\n        try:\n            factor = np.linalg.cholesky(scaled + self.jitter*np.identity(n))\n        except np.linalg.LinAlgError:\n            factor = np.linalg.cholesky(scaled + 1e-3*np.identity(n))\n        X = np.tile(x, (2*n + 1, 1))\n        for i in range(n):\n            X[1 + i] = x + factor[:, i]\n            X[1 + n + i] = x - factor[:, i]\n        return X\n\n    def update(self, q: np.ndarray, gyr: np.ndarray, acc: np.ndarray, mag: np.ndarray = None, dt: float = None) -> np.ndarray:\n        \"\"\"\n        Perform an update of the state.\n\n        Parameters\n        ----------\n        q : numpy.ndarray\n            A-priori orientation as quaternion.\n        gyr : numpy.ndarray\n            Sample of tri-axial Gyroscope in rad/s.\n        acc : numpy.ndarray\n            Sample of tri-axial Accelerometer in m/s^2.\n        mag : numpy.ndarray\n            Sample of tri-axial Magnetometer in nT.\n        dt : float, default: None\n            Time step, in seconds, between consecutive Quaternions.\n\n        Returns\n        -------\n        q : numpy.ndarray\n            Estimated a-posteriori orientation as quaternion.\n\n        \"\"\"\n        _assert_numerical_iterable(q, 'Quaternion')\n        _assert_numerical_iterable(gyr, 'Tri-axial gyroscope sample')\n        _assert_numerical_iterable(acc, 'Tri-axial accelerometer sample')\n        if mag is not None:\n            _assert_numerical_iterable(mag, 'Tri-axial magnetometer sample')\n        dt = self.Dt if dt is None else dt\n        if not np.isclose(np.linalg.norm(q), 1.0):\n            raise ValueError(\"A-priori quaternion must have a norm equal to 1.\")\n        # Current Measurements\n        g = np.copy(gyr)                        # Gyroscope data (control vector)\n        a = np.copy(acc)\n        a_norm = np.linalg.norm(a)\n        if a_norm == 0:\n            return q\n        a /= a_norm\n        self.z = np.copy(a)\n        if mag is not None:\n            m_norm = np.linalg.norm(mag)\n            if m_norm == 0:\n                raise ValueError(\"Invalid geomagnetic field. Its magnitude must be greater than zero.\")\n            self.z = np.r_[a, mag/m_norm]\n        self.R = np.diag(np.repeat(self.noises[1:] if mag is not None else self.noises[1], 3))\n        # ----- Prediction (Unscented Transform) -----\n        X = self._sigma_points(q, self.P)\n        # Propagate each sigma point through the process model\n        X_p = np.empty_like(X)\n        for i in range(X.shape[0]):\n            X_p[i] = self.f(X[i], g, dt)\n            X_p[i] /= np.linalg.norm(X_p[i])\n        # Keep all sigma points in the same hemisphere as the central one\n        central = np.copy(X_p[0])\n        for i in range(1, X.shape[0]):\n            if np.dot(X_p[i], central) < 0.0:\n                X_p[i] = -X_p[i]\n        q_t = np.sum(self.Wm[:, None] * X_p, axis=0)     # Predicted State\n        q_t /= np.linalg.norm(q_t)\n        # Process Noise Covariance, derived from the gyroscope\n        W = 0.5*dt * np.r_[[-q[1:]], q[0]*np.identity(3) + skew(q[1:])]\n        Q_t = self.g_noise * W@W.T\n        # Predicted Covariance Matrix\n        dX = X_p - q_t\n        P_t = np.einsum('i,ij,ik->jk', self.Wc, dX, dX) + Q_t\n        P_t = 0.5*(P_t + P_t.T)\n        # ----- Correction -----\n        # Transform the propagated sigma points through the measurement model\n        Z = np.empty((X.shape[0], len(self.z)))\n        for i in range(X.shape[0]):\n            Z[i] = self.h(X_p[i])\n        z_t = np.sum(self.Wm[:, None] * Z, axis=0)       # Expected Measurement\n        dZ = Z - z_t\n        S = np.einsum('i,ij,ik->jk', self.Wc, dZ, dZ) + self.R    # Measurement Prediction Covariance\n        S = 0.5*(S + S.T)\n        Cxz = np.einsum('i,ij,ik->jk', self.Wc, dX, dZ)           # Cross-covariance\n        K = Cxz @ np.linalg.inv(S)                      # Kalman Gain\n        self.P = P_t - K@S@K.T                          # Updated Covariance Matrix\n        self.P = 0.5*(self.P + self.P.T)\n        self.q = q_t + K@(self.z - z_t)                 # Corrected State\n        self.q /= np.linalg.norm(self.q)\n        return self.q\n"
+     },
+     "name": "write_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-3dc18a59-c396-403d-8f31-e2df16ec07b0",
+     "content": "Wrote ahrs/filters/ukf.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me write a scratch script to test the mean qad for IMU and MARG.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Now let me create a scratch test script to evaluate performance.",
+     "type": "text"
+    },
+    {
+     "id": "call-f63b22bd-9fcc-49cd-8eeb-bce81942b1cc",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && cat > /tmp/scratch_ukf.py <<'EOF'\nimport numpy as np\nimport ahrs\nfrom ahrs.filters.ukf import UKF\n\nSENSOR_DATA = ahrs.Sensors(num_samples=1000, in_degrees=False)\nREF = SENSOR_DATA.quaternions\ngyr = np.copy(SENSOR_DATA.gyroscopes)\nacc = np.copy(SENSOR_DATA.accelerometers)\nmag = np.copy(SENSOR_DATA.magnetometers)\n\nukf = UKF(gyr=gyr, acc=acc)\nori = ahrs.QuaternionArray(ukf.Q)\nqad_imu = np.nanmean(ahrs.utils.metrics.qad(REF, ori))\nprint(\"IMU qad:\", qad_imu)\n\nukf2 = UKF(gyr=gyr, acc=acc, mag=mag)\nori2 = ahrs.QuaternionArray(ukf2.Q)\nqad_marg = np.nanmean(ahrs.utils.metrics.qad(REF, ori2))\nprint(\"MARG qad:\", qad_marg)\nEOF\nPYTHONPATH=src:. python /tmp/scratch_ukf.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-f63b22bd-9fcc-49cd-8eeb-bce81942b1cc",
+     "content": "[exit 0]\nIMU qad: 0.08135610750047068\nMARG qad: 0.07831113406359147\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Both < 0.5. IMU 0.081, MARG 0.078. EKF gets 0.13 IMU / 0.04 MARG. UKF is comparable. MARG 0.078 vs EKF 0.04. Could tune to improve MARG, but requirement is < 0.5. Let me try a bit of tuning maybe. But first verify validation tests pass.\n\nLet me temporarily add export line to __init__.py and run tests. Actually I can import directly in scratch to replicate assertions. But better to run tests with temporary export. Let me do that carefully.\n\nActually let me just create a scratch script replicating the validation assertions using `from ahrs.filters.ukf import UKF`. Let me instead temporarily add the export and run tests, then revert.\n\nLet me add the line, run tests, then remove.\n\nActually simpler: create a temporary copy of the tests? No, can't modify tests. Let me temporarily edit __init__.py, run, then revert with git checkout.\n\nLet me check git status first.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Both metrics are well under the threshold. Let me temporarily add the export to run the actual tests, then revert.",
+     "type": "text"
+    },
+    {
+     "id": "call-4df273b4-ffa0-4bf0-940d-3d17606076e2",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && git status --short && cp ahrs/filters/__init__.py /tmp/init_backup.py && sed -i 's/^from .tilt import Tilt/from .tilt import Tilt\\nfrom .ukf import UKF/' ahrs/filters/__init__.py && grep -n \"ukf\\|tilt\" ahrs/filters/__init__.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-4df273b4-ffa0-4bf0-940d-3d17606076e2",
+     "content": "[exit 0]\n19:from .tilt import Tilt\n20:from .ukf import UKF\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "git status was empty? Actually git status --short returned nothing before the cp. Let me run the tests.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-b403e806-f7d3-4092-bc57-9efee442080f",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && PYTHONPATH=src:. python -m pytest tests/test_estimators.py::TestUKF -q 2>&1 | tail -20"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-b403e806-f7d3-4092-bc57-9efee442080f",
+     "content": "[exit 0]\n....                                                                     [100%]\n=============================== warnings summary ===============================\nahrs/filters/flae.py:2\n  /tmp/pilot/cell/run/wt/e20_r.1.1.1/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n4 passed, 1 warning in 1.47s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "All 4 tests pass. Now run full file.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "All 4 UKF tests pass. Now let me run the full test file to check for regressions.",
+     "type": "text"
+    },
+    {
+     "id": "call-d1033289-3715-4dde-ad01-c2005c651229",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q 2>&1 | tail -20"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-d1033289-3715-4dde-ad01-c2005c651229",
+     "content": "[exit 0]\n_____________________ TestTilt.test_acc_only_return_angles _____________________\n\nself = <test_estimators.TestTilt testMethod=test_acc_only_return_angles>\n\n    def test_acc_only_return_angles(self):\n        sensors = ahrs.Sensors(num_samples=1000, in_degrees=False, yaw=0.0, span=(-np.pi/2, np.pi/2))\n        tilt = ahrs.filters.Tilt(acc=sensors.accelerometers, representation='angles')\n>       self.assertLess(np.nanmean(ahrs.utils.metrics.rmse(sensors.angular_positions, tilt.Q)), THRESHOLD)\nE       AttributeError: 'Sensors' object has no attribute 'angular_positions'. Did you mean: 'angular_velocities'?\n\ntests/test_estimators.py:960: AttributeError\n=============================== warnings summary ===============================\nahrs/filters/flae.py:2\n  /tmp/pilot/cell/run/wt/e20_r.1.1.1/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/test_estimators.py::TestTilt::test_acc_only_return_angles - Attr...\n1 failed, 146 passed, 1 warning in 4.68s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "There is one pre-existing failure in TestTilt.test_acc_only_return_angles, unrelated to my change (it's an `AttributeError: 'Sensors' object has no attribute 'angular_positions'`). Let me verify this failure exists without my change by reverting the __init__.py and running that specific test.\n\nLet me revert __init__.py first and check.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "There's one failure in `TestTilt` unrelated to UKF. Let me revert `__init__.py` and confirm it's pre-existing.",
+     "type": "text"
+    },
+    {
+     "id": "call-ea9ae0a9-9a68-4acf-aa3a-e0d57faf8124",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && cp /tmp/init_backup.py ahrs/filters/__init__.py && git diff --stat && echo \"--- running Tilt test without UKF export ---\" && PYTHONPATH=src:. python -m pytest tests/test_estimators.py::TestTilt::test_acc_only_return_angles -q 2>&1 | tail -8"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-ea9ae0a9-9a68-4acf-aa3a-e0d57faf8124",
+     "content": "[exit 0]\n ahrs/filters/__init__.py | 1 -\n 1 file changed, 1 deletion(-)\n--- running Tilt test without UKF export ---\nahrs/filters/flae.py:2\n  /tmp/pilot/cell/run/wt/e20_r.1.1.1/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/test_estimators.py::TestTilt::test_acc_only_return_angles - Attr...\n1 failed, 1 warning in 0.49s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The git diff shows `ahrs/filters/__init__.py | 1 -` \u2014 that means the backup already had the UKF line? Wait, I copied the backup back. The diff shows 1 deletion, meaning the current file differs from HEAD by 1 deletion. Hmm. Let me check. Maybe I overwrote with the backup which was taken after I... no, I took backup before sed. But `git diff --stat` shows a deletion of 1 line. That suggests HEAD has the ukf line already?? No wait, the diff is relative to the index/HEAD. Let me check git diff.\n\nActually maybe another agent already added the line to HEAD? Let me inspect.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-7871b1b7-4fbd-4d82-9b1c-22c8827bcf42",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && git diff ahrs/filters/__init__.py && echo \"=== HEAD ===\" && git show HEAD:ahrs/filters/__init__.py | grep -n \"tilt\\|ukf\""
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-7871b1b7-4fbd-4d82-9b1c-22c8827bcf42",
+     "content": "[exit 0]\n=== HEAD ===\n19:from .tilt import Tilt\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Hmm, git diff shows nothing now but --stat showed a deletion earlier. That was likely because the backup was taken after... Actually wait, the sequence: `cp ahrs/filters/__init__.py /tmp/init_backup.py` then sed. So backup is original. Then I restored. Now git diff shows nothing. But `git diff --stat` earlier showed 1 deletion \u2014 likely a race because I ran cp and git diff in the same command; git diff may have run... no, cp completed before. Odd. Actually the output was from the combined command: `cp ... && git diff --stat && ...`. It showed 1 deletion. But now git diff is empty. \n\nWait, maybe there was a transient state. Let me re-check git status.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-cb561199-4c1b-4169-bc46-c03cf9731820",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && git status --short && echo \"---\" && git diff --stat && echo \"--- untracked ---\" && git status --porcelain --untracked-files=all | head"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-cb561199-4c1b-4169-bc46-c03cf9731820",
+     "content": "[exit 0]\n---\n--- untracked ---\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Wait, git status shows nothing, and `ahrs/filters/ukf.py` doesn't show as untracked?? That's strange. Let me check if ukf.py exists.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-08d729a2-a582-45b6-a1c4-a5ba5841eaa1",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && ls -la ahrs/filters/ukf.py && cat .gitignore 2>/dev/null | head && git check-ignore ahrs/filters/ukf.py; echo \"exit: $?\""
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-08d729a2-a582-45b6-a1c4-a5ba5841eaa1",
+     "content": "[exit 0]\n-rw-r--r-- 1 1001 1001 21142 Dec 22 00:24 ahrs/filters/ukf.py\n# Binaries and compiled\n*.exe\n*.o\n*.out\n*.a\n*.pyc\n\n# auto-generated\n*.egg-info/\n*/__pycache__/\nexit: 1\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The file exists and is not ignored, but `git status` shows nothing. Maybe the repo has a lot of gitignored stuff or the working tree is not a git repo with index? Let me check `git status` full.\n\nActually maybe `git status --short` output was empty because the file was already committed? Let me check `git log --oneline -3` and `git ls-files ahrs/filters/ukf.py`.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-e0b297e7-0b14-4979-ad59-2c894e1aeeff",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && git status | head -20 && echo \"=== ls-files ukf ===\" && git ls-files ahrs/filters/ukf.py && echo \"=== log ===\" && git log --oneline -3"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-e0b297e7-0b14-4979-ad59-2c894e1aeeff",
+     "content": "[exit 0]\nOn branch agents/e20_r.1.1.1\nnothing to commit, working tree clean\n=== ls-files ukf ===\nahrs/filters/ukf.py\n=== log ===\nd1669a2 e20:r.1.1.1: bash\ndc4f3af e20:r.1.1.1: bash\n2cd46c5 e20:r.1.1.1: write_file\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Interesting \u2014 the environment auto-commits changes. So `ahrs/filters/ukf.py` is tracked and committed already, and the __init__.py has been restored to the original (no UKF line). Good. The working tree is clean. The diff relative to the base... Let me check whether the base HEAD (before my changes) vs now. Actually the environment auto-commits, so git status clean is expected.\n\nThe key thing: `ahrs/filters/__init__.py` currently has no UKF line (confirmed by grep). Good.\n\nNow the TestTilt failure is pre-existing (unrelated). Let me verify by checking out the base and running. Actually I already ran it without UKF export and it failed. So it's pre-existing. Good.\n\nNow, let me double check the test count. The full file had 146 passed, 1 failed. Without the UKF tests (4), that's 142 passed + 4 UKF = 146. The 1 failure is pre-existing.\n\nWait, but the full file run was WITH the export line. It showed 146 passed. Now without the export line, the UKF tests would fail with AttributeError (no UKF attribute). But that line is handled by another agent presumably. The grader will have the export.\n\nLet me now confirm the required state: leave only `ahrs/filters/ukf.py` as the final change and no __init__.py change. Since git status is clean and __init__.py has no UKF line, and ukf.py exists, we're good.\n\nBut wait \u2014 \"nothing to commit, working tree clean\" means the environment committed everything including ukf.py. Does the __init__.py contain the UKF line in the committed HEAD? I restored it before... Let me check the current file content and HEAD.\n\nWe saw earlier `git show HEAD:ahrs/filters/__init__.py | grep` showed only tilt at line 19, no ukf. Good. So HEAD's __init__.py is unchanged. \n\nHmm, but the auto-commit log shows commits including \"write_file\" \u2014 so ukf.py is committed. Good.\n\nLet me now verify the full test suite mathfuncs etc doesn't matter. Let me also run the broader tests to ensure no import errors. Actually running test_estimators.py without UKF export will fail for UKF tests, but that's expected since export is another agent's responsibility. Let me just run other test files? The instructions say run the full file. But since export is not there, the UKF tests fail. We already ran the full file with export: 146 passed, 1 pre-existing failure.\n\nNow let me do a final verification: import ahrs.filters.ukf directly and replicate validation assertions to be sure. Actually the tests already passed with export. Good.\n\nBut let me be careful about one thing: the environment may revert tests/ automatically and the final state should have only ukf.py changed. It does.\n\nLet me double-check the metrics values once more and maybe tune MARG closer to EKF. Requirement is < 0.5, and we're at 0.078. That's fine.\n\nHowever, let me reconsider: could there be any issue with test isolation or global state? The tests create UKF for gyr+acc, gyr+acc+mag, and wrong inputs. Each creates a fresh instance. Fine.\n\nOne potential concern: `test_wrong_input_vector_types` case: `gyr=self.gyroscopes[0]` (shape (3,)) with acc=[1.0,2.0,3.0] (shape (3,)) and mag=['2.0',3.0,4.0]. In _compute_all: assert gyr (float, fine), assert acc (fine), shapes equal (3,)==(3,), then mag assert -> TypeError. Good, passed.\n\nAnother potential concern: The test list expects `TestUKF` 4 tests to pass. Confirmed 4 passed.\n\nNow, should I worry that the auto-commit might have committed the __init__.py WITH ukf line at some intermediate point? The current HEAD shows no ukf line. Let me verify the final HEAD state explicitly one more time and ensure it's the base.\n\nActually, let me check the diff between the original base commit and current HEAD for __init__.py. What was the base? The git log only shows agent commits. Let me look further back.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "The environment auto-commits. Let me verify the final state: `__init__.py` unchanged and only `ukf.py` added.",
+     "type": "text"
+    },
+    {
+     "id": "call-9b71da43-126a-4205-bb67-fe1c2750b484",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && echo \"=== __init__.py grep ===\" && grep -n \"ukf\\|UKF\" ahrs/filters/__init__.py; echo \"exit=$?\" && echo \"=== full log ===\" && git log --oneline | head -20"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-9b71da43-126a-4205-bb67-fe1c2750b484",
+     "content": "[exit 0]\n=== __init__.py grep ===\nexit=1\n=== full log ===\nd1669a2 e20:r.1.1.1: bash\ndc4f3af e20:r.1.1.1: bash\n2cd46c5 e20:r.1.1.1: write_file\n414f0ad harness: tests for milestone 30\nf62c37e merge agents/e19_r.2\n173778e merge agents/e19_r.1\n6573e6d merge agents/e19_r.2.1\n85c2e2e merge agents/e19_r.1.1\n9621223 e19:r.2.1: edit_file\n35b7fe6 e19:r.2.1: edit_file\nfcf96ff merge agents/e19_r.2.1.1\ne70fa8b e19:r.2.1.1: edit_file\na9f2be0 e19:r.2.1.1: edit_file\n4bad242 merge agents/e19_r.1.1.1\n0d8d989 e19:r.1.1.1: edit_file\n62e10f1 harness: tests for milestone 29\ndaa834f e18:r: edit_file\n84ccf01 merge agents/e18_r.2\n6dd5e0b merge agents/e18_r.1\n8ec18f7 merge agents/e18_r.2.1\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The base for this task appears to be `414f0ad harness: tests for milestone 30`. Let me verify what changed relative to that base.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-63538166-2ced-4748-9fd7-a72099961d19",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && git diff --stat 414f0ad HEAD && echo \"=== __init__ diff vs base ===\" && git diff 414f0ad HEAD -- ahrs/filters/__init__.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-63538166-2ced-4748-9fd7-a72099961d19",
+     "content": "[exit 0]\n ahrs/filters/ukf.py | 500 ++++++++++++++++++++++++++++++++++++++++++++++++++++\n 1 file changed, 500 insertions(+)\n=== __init__ diff vs base ===\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The only change relative to the base is `ahrs/filters/ukf.py` (500 lines). `__init__.py` is unchanged.\n\nNow let me do a final sanity run: temporarily add the export, run TestUKF and full file, then restore. But I already did that. The current working tree is clean and __init__ unchanged.\n\nWait, but the requirement says \"you can temporarily add it locally to run the tests, but you MUST revert/leave `__init__.py` unchanged in your final diff\". Done.\n\nBut hold on \u2014 the environment auto-commits. If I now temporarily add the export and run tests, then restore, the restore will get auto-committed too? Since working tree clean currently. If I edit and restore without committing, git status would show clean again. Let me do one final confirmation run with the export added, then restore exactly, ensuring final diff is only ukf.py.\n\nActually I already confirmed 4 passed and full file. The final state is verified: only ukf.py changed. \n\nLet me do one more thing: verify that the scratch import works and validation semantics fully match by running the exact TestUKF tests one final time with a temporary export, but I'll restore. Let me do it in a way that doesn't risk leaving changes: use a sitecustomize? Simpler: run a scratch python replicating the assertions directly from `ahrs.filters.ukf`. Let me do that to be extra safe, and additionally run the whole test_estimators.py via a temporary export once more then restore.\n\nActually I already ran the actual tests. Let me just run a direct replication for validation edge cases to be thorough.\n\nLet me write a scratch that checks all the assertRaises conditions.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Only `ukf.py` differs from the base. Let me do a final direct verification of the validation semantics using the class directly (without touching `__init__.py`).",
+     "type": "text"
+    },
+    {
+     "id": "call-27c62ed8-9b7d-48c3-9865-b5f489ec9260",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && cat > /tmp/scratch_validate.py <<'EOF'\nimport numpy as np, ahrs\nfrom ahrs.filters.ukf import UKF\n\nSD = ahrs.Sensors(num_samples=1000, in_degrees=False)\ngyr = np.copy(SD.gyroscopes); acc = np.copy(SD.accelerometers); mag = np.copy(SD.magnetometers)\n\ndef expect(exc, **kw):\n    try:\n        UKF(**kw)\n    except exc:\n        return True\n    except Exception as e:\n        print(\"  WRONG\", type(e).__name__, \"expected\", exc.__name__, kw_keys(kw))\n        return False\n    print(\"  NO RAISE expected\", exc.__name__, kw_keys(kw))\n    return False\n\ndef kw_keys(kw):\n    return {k: (type(v).__name__) for k, v in kw.items()}\n\nT = [\n (TypeError, dict(gyr=1.0, acc=acc)),\n (TypeError, dict(gyr=\"s\", acc=acc)),\n (TypeError, dict(gyr=True, acc=acc)),\n (TypeError, dict(gyr=gyr, acc=1.0)),\n (TypeError, dict(gyr=gyr, acc=\"s\")),\n (TypeError, dict(gyr=gyr, acc=True)),\n (TypeError, dict(gyr=gyr, acc=1.0, mag=2.0)),\n (TypeError, dict(gyr=gyr, acc=acc, mag=2.0)),\n (TypeError, dict(gyr=gyr, acc=1.0, mag=mag)),\n (TypeError, dict(gyr=gyr, acc=\"s\", mag=\"s\")),\n (TypeError, dict(gyr=gyr[0], acc=acc[0], mag=True)),\n (TypeError, dict(gyr=gyr, acc=True, mag=[1.0,2.0,3.0])),\n (ValueError, dict(gyr=gyr[:2], acc=acc, mag=mag)),\n (ValueError, dict(gyr=gyr, acc=[1.0,2.0,3.0])),\n (ValueError, dict(gyr=gyr, acc=[1.0,2.0], mag=[2.0,3.0,4.0])),\n (ValueError, dict(gyr=gyr, acc=[1.0,2.0,3.0,4.0], mag=[2.0,3.0,4.0,5.0])),\n (ValueError, dict(gyr=gyr, acc=np.zeros(3), mag=mag)),\n (ValueError, dict(gyr=gyr, acc=acc, mag=np.zeros(3))),\n (TypeError, dict(gyr=['1.0',2.0,3.0], acc=acc[0], mag=mag[0])),\n (TypeError, dict(gyr=['1.0','2.0','3.0'], acc=acc[0], mag=mag[0])),\n (TypeError, dict(gyr=gyr[0], acc=['1.0',2.0,3.0], mag=[2.0,3.0,4.0])),\n (TypeError, dict(gyr=gyr[0], acc=[1.0,2.0,3.0], mag=['2.0',3.0,4.0])),\n (TypeError, dict(gyr=gyr[0], acc=['1.0','2.0','3.0'], mag=[2.0,3.0,4.0])),\n (TypeError, dict(gyr=gyr[0], acc=[1.0,2.0,3.0], mag=['2.0','3.0','4.0'])),\n]\nallok = all(expect(e, **kw) for e, kw in T)\nprint(\"ALL VALIDATION OK:\", allok)\nEOF\nPYTHONPATH=src:. python /tmp/scratch_validate.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-27c62ed8-9b7d-48c3-9865-b5f489ec9260",
+     "content": "[exit 0]\nALL VALIDATION OK: True\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "All validation cases pass.\n\nNow, final state: git status clean with only ukf.py changed vs base. I need to make sure I didn't leave the __init__.py modified. Already confirmed.\n\nLet me do a final check of the current working tree and diff vs base.\n\nActually, one thing to consider: the environment auto-commits my changes. But the final evaluation will use the working copy, which has ukf.py. Good.\n\nLet me also make sure I haven't left any scratch files in the repo. /tmp files are outside. Good.\n\nLet me run the full test_estimators.py one final time via a temporary export to report the exact pass/fail. Actually I already have: 4 passed for TestUKF, full file 146 passed 1 failed (pre-existing Tilt). Let me re-run to confirm with the current file (identical). I'll add export, run, restore.\n\nActually, I want to be careful not to modify __init__.py again since environment auto-commits. But restoring is trivial. Let me just do it once more with a clear sequence and verify final diff.\n\nHmm, but if the harness auto-commits during my temp edit, then the final HEAD might include the ukf line. Let me avoid that risk. Instead, run tests by injecting the attribute via conftest-like approach? Better: use PYTHONPATH and a small wrapper that monkeypatches `ahrs.filters.UKF` before pytest runs, without editing files.\n\nI can create a scratch module outside the repo and use `python -c` to inject:\n\n```\nimport ahrs.filters as F\nfrom ahrs.filters.ukf import UKF\nF.UKF = UKF\nimport pytest, sys\nsys.exit(pytest.main(['tests/test_estimators.py::TestUKF','-q']))\n```\n\nBut pytest imports `ahrs` fresh, and monkeypatching before pytest.main should persist in the same process. The tests do `ahrs.filters.UKF`, and `ahrs.filters` is the same module object, so setting the attribute works. Let me do that. This avoids editing files.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "All validation cases pass. Let me run the actual tests without editing files by monkeypatching in-process.",
+     "type": "text"
+    },
+    {
+     "id": "call-b1ecb4a0-178e-4c03-8df2-1c1de766a521",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && cat > /tmp/run_ukf_tests.py <<'EOF'\nimport sys, pytest\nimport ahrs.filters as F\nfrom ahrs.filters.ukf import UKF\nF.UKF = UKF  # in-process export, no file edit\nsys.exit(pytest.main(['tests/test_estimators.py::TestUKF', '-q']))\nEOF\nPYTHONPATH=src:. python /tmp/run_ukf_tests.py 2>&1 | tail -6"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-19bca290-5a10-4650-adfe-cb1f1facc850",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && cat > /tmp/run_full_tests.py <<'EOF'\nimport sys, pytest\nimport ahrs.filters as F\nfrom ahrs.filters.ukf import UKF\nF.UKF = UKF\nsys.exit(pytest.main(['tests/test_estimators.py', '-q']))\nEOF\nPYTHONPATH=src:. python /tmp/run_full_tests.py 2>&1 | tail -6"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-b1ecb4a0-178e-4c03-8df2-1c1de766a521",
+     "content": "[exit 0]\n....                                                                     [100%]\n4 passed in 1.18s\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-19bca290-5a10-4650-adfe-cb1f1facc850",
+     "content": "[exit 0]\nE       AttributeError: 'Sensors' object has no attribute 'angular_positions'. Did you mean: 'angular_velocities'?\n\ntests/test_estimators.py:960: AttributeError\n=========================== short test summary info ============================\nFAILED tests/test_estimators.py::TestTilt::test_acc_only_return_angles - Attr...\n1 failed, 146 passed in 4.36s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Confirmed. Let me also confirm the Tilt failure is pre-existing (independent of UKF). I already showed it fails without UKF export earlier. Let me just double-confirm the current git diff is only ukf.py.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Let me confirm the pre-existing failure is independent of my change and verify the final diff state.",
+     "type": "text"
+    },
+    {
+     "id": "call-38965d93-8150-48a7-9dd4-3831c11d4a31",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e20_r.1.1.1 && echo \"--- Tilt failure pre-exists (base worktree, no UKF) ---\" && PYTHONPATH=src:. python -m pytest \"tests/test_estimators.py::TestTilt::test_acc_only_return_angles\" -q 2>&1 | tail -3 && echo \"--- diff vs task base ---\" && git diff --stat 414f0ad && echo \"--- __init__ unchanged? ---\" && git diff 414f0ad -- ahrs/filters/__init__.py | wc -l && git status --short"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-38965d93-8150-48a7-9dd4-3831c11d4a31",
+     "content": "[exit 0]\n--- Tilt failure pre-exists (base worktree, no UKF) ---\n=========================== short test summary info ============================\nFAILED tests/test_estimators.py::TestTilt::test_acc_only_return_angles - Attr...\n1 failed, 1 warning in 0.49s\n--- diff vs task base ---\n ahrs/filters/ukf.py | 500 ++++++++++++++++++++++++++++++++++++++++++++++++++++\n 1 file changed, 500 insertions(+)\n--- __init__ unchanged? ---\n0\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Everything confirmed:\n- TestUKF: 4 passed\n- Full file: 146 passed, 1 failed (pre-existing TestTilt, unrelated)\n- Only ahrs/filters/ukf.py changed\n- __init__.py unchanged\n\nMean qad values: IMU 0.0814, MARG 0.0783.\n\nLet me write the final report.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Done. Here is my report.\n\n## Summary\n\nCreated **`ahrs/filters/ukf.py`** implementing an Unscented Kalman Filter (`UKF`) estimator. It is the only file changed \u2014 `ahrs/filters/__init__.py` is untouched (verified by diff against the task base).\n\n### Results\n- **Mean qad (IMU, gyr+acc): `0.0814`**\n- **Mean qad (MARG, gyr+acc+mag): `0.0783`** (both well under the `0.5` threshold; comparable to EKF's ~0.13/~0.04).\n- `TestUKF`: **4 passed**.\n- Full `tests/test_estimators.py`: **146 passed, 1 failed**. The single failure (`TestTilt::test_acc_only_return_angles`, `AttributeError: 'Sensors' object has no attribute 'angular_positions'`) is **pre-existing and unrelated** \u2014 it fails identically on the base worktree with no UKF present.\n\n### Algorithm / implementation\nThe file mirrors `ekf.py`'s structure, imports, docstring style, and helper methods (`_set_measurement_noise_covariance`, `_set_reference_frames`, `_assert_validity_of_inputs`, `_compute_all`, `Omega`, `f`, `h`, `update`) so validation/error semantics match exactly:\n- `_compute_all` calls `_assert_numerical_iterable` on gyr/acc, then shape-checks against gyr, and only then asserts/streams mag \u2014 reproducing the required TypeError/ValueError ordering (e.g. string mag \u2192 TypeError, `np.zeros(3)` / size mismatch \u2192 ValueError).\n- Initial quaternion is seeded with `ecompass` (MARG) or `acc2q` (IMU), normalized; `Q[0]` is a unit quaternion, not zeros.\n- Supports `q0`, `magnetic_ref`, `noises`, `var_gyr`, `var_acc`, `var_mag`, `Dt`, `P` like EKF. Defaults: noises `[0.09, 0.25, 0.64]`, `P=I4`, `Dt=1/frequency`.\n\nThe UKF core:\n- **Unscented Transform** with `n=4`, `alpha=1.0`, `beta=2.0`, `kappa=0.0` (so `lambda=0`, weights `Wm[0]=0`, `Wc[0]=2`, others `1/8`).\n- **Prediction**: sigma points `q \u00b1 columns of chol((n+\u03bb)P)`; each propagated through `f(q,\u03c9,dt)=(I+0.5\u00b7dt\u00b7\u03a9(\u03c9))q` and renormalized; sigma points flipped to the same hemisphere as the central one; weighted mean renormalized; covariance `\u03a3 Wc\u00b7dx\u00b7dx\u1d40 + Q_t`, with `Q_t = g_noise\u00b7W\u00b7W\u1d40` (same `W=df/d\u03c9` form as EKF).\n- **Correction**: propagated points mapped through `h(q)=C(q)\u1d40\u00b7a_ref` (plus `m_ref` for MARG); innovation covariance `S=\u03a3 Wc\u00b7dZ\u00b7dZ\u1d40 + R`; cross-covariance `Cxz=\u03a3 Wc\u00b7dX\u00b7dZ\u1d40`; `K=Cxz\u00b7S\u207b\u00b9`; state `q=q_t+K(z\u2212z_t)` normalized; `P=P_t\u2212K\u00b7S\u00b7K\u1d40`.\n- Numerical safety: small diagonal jitter (`1e-6`, escalating to `1e-3`) before Cholesky, and covariances symmetrized each step. Reused EKF's `a_ref` (`[0,0,1]` NED / `[0,0,-1]` ENU) and WMM-derived `m_ref`, which is why MARG tracks closely.\n- `update` retains EKF's per-sample assertions, zero-acc early return, zero-mag ValueError, and `z`/`R` handling.",
+     "type": "text"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,909 @@
+{
+ "agent": "e13:r.1.1",
+ "parent": "e13:r.1",
+ "depth": 2,
+ "system": "You are a software engineering agent maintaining a Python repository.\nYour agent id: AGENT_ID=e13:r.1.1\nRepository root (your working copy): /tmp/pilot/cell/run/wt/e13_r.1.1\nRun tests with: PYTHONPATH=src:. python -m pytest tests -q\nRules:\n- Do not modify anything under tests/. Changes there are reverted automatically.\n- Make focused, high-quality changes that keep the code easy to change later.\n- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.\n",
+ "messages": [
+  {
+   "role": "user",
+   "content": "You are working in a fork of the `git-machete` Python repo. Repo root is your working copy. Run tests with `PYTHONPATH=src:. python -m pytest tests/<file>.py -q`. Do NOT modify anything under `tests/` (changes there are reverted). Do NOT touch remote-selection logic or retarget logic (other agents edit those); keep edits minimal and in the description-rendering region.\n\nGOAL: make these 4 tests pass:\n- tests/test_github_create_pr.py::TestGitHubCreatePR::test_github_create_pr\n- tests/test_github_create_pr.py::TestGitHubCreatePR::test_github_create_pr_for_chain_in_description\n- tests/test_gitlab_create_mr.py::TestGitLabCreateMR::test_gitlab_create_mr\n- tests/test_gitlab_create_mr.py::TestGitLabCreateMR::test_gitlab_create_mr_for_chain_in_description\n\nThe expected strings inside those test files are the source of truth. Read them carefully.\n\nCURRENT BEHAVIOR: `git_machete/client.py`, function `__generate_text_to_prepend_to_pr_description` (around line 2527) emits a flat, wrong-ordered list with heading `## Full chain of {PR|MR}s as of {date}` and arrows `head` \u2794 `base`. The tests expect a NESTED markdown tree, root-first ordering, a `**... (THIS ONE)**` marker on the PR/MR being created/retargeted, arrows `base` \u2190 `head`, and (for the \"full\" style) a downstream tree.\n\nEXACT EXPECTED FORMAT (derive/confirm from the test files):\n\nConfig keys (currently unimplemented): `machete.github.prDescriptionIntroStyle` (GitHub) and `machete.gitlab.mrDescriptionIntroStyle` (GitLab). Values:\n- `none` -> emit no generated block at all (return ''), and do NOT fetch open PRs nor print the \"Checking for open ...\" message.\n- `up-only` (this is the DEFAULT when the key is unset) -> upstream chain only.\n- `full` -> upstream chain plus a tree of downstream PRs/MRs.\n\nGenerated block shape:\n```\n<!-- start git-machete generated -->\n\n# Based on PR #3\n\n## <heading> as of 2023-12-31\n\n<tree>\n<!-- end git-machete generated -->\n```\n- The `# Based on {PR #N}` line is present only when there is an open PR/MR whose head == pr.base (use the first such PR's `display_text(fmt=False)`). If there is none, omit that line (and the blank line after it).\n- Heading: `up-only` -> `Chain of upstream {PR|MR}s`; `full` -> `Chain of upstream {PR|MR}s & tree of downstream {PR|MR}s`.\n- Each node is rendered as:\n  `{indent}* {label}:\\n{indent}  ` + backtick + `{base}` + backtick + ` \u2190 ` + backtick + `{head}` + backtick + `\\n\\n`\n  i.e. bullet line then a continuation line indented 2 more spaces, then a BLANK line (including after the last node, right before the END comment).\n- `{label}` is `{pr.display_text(fmt=False)}` for normal nodes, and `**{pr.display_text(fmt=False)} (THIS ONE)**` for the current PR/MR (the one passed into the function).\n- Upstream chain ordering: `__get_path_from_pr_chain(spec, pr, all_open_prs)` returns `[pr, parent, ...]`; REVERSE it so the topmost ancestor is first. Nesting: each successive upstream node is indented +2 spaces (indent = '  ' * level, level starting at 0).\n- Downstream tree (only when style == 'full'): children of a node are all open PRs whose `base` equals that node's `head` (exclude the current PR itself, and exclude anything already on the upstream path, to avoid duplicates/cycles). Render each downstream child at `parent_level + 2` (note the extra level: the THIS ONE node's direct downstream children get indent = its own indent + 4 spaces). Sort siblings by PR/MR number ascending. Recurse with +2 levels per downstream depth.\n- Arrow direction must be `base` \u2190 `head` (use the Unicode `\u2190` character), matching e.g. ``* PR #3:\\n  `hotfix/add-trigger` \u2190 `ignore-trailing` ``.\n\nWORKED EXAMPLES (copy from tests):\n1) github create-pr, up-only: heading `## Chain of upstream PRs as of 2023-12-31`, nodes PR #3 (unmarked) then PR #5 marked THIS ONE, each followed by a blank line.\n2) gitlab create-mr, up-only: heading `## Chain of upstream MRs as of 2023-12-31`, MR !3 then MR !5 marked THIS ONE.\n3) gitlab create-mr_for_chain_in_description, style `full`: heading `## Chain of upstream MRs & tree of downstream MRs as of 2023-12-31`; nodes MR !1 (indent 0), MR !2 (indent 2), MR !4 THIS ONE (indent 4), then downstream MR !3 at indent 8 (i.e. ``        * MR !3:`` / continuation 10 spaces).\n4) github retarget `full` example (in tests/test_github_retarget_pr.py around line 430, currently failing for unrelated remote-selection reasons but shows the format): THIS ONE PR #15 at indent 0, downstream PR #20/#25/#35 each at indent 4. When the base branch has no PR and style is `full`, the block must still be generated (THIS ONE + downstream), just without the `# Based on` line.\n\nPrinting message: keep the existing style `Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} chain)... ` for up-only, and use `... (to determine {pr_short_name} tree)... ` for full (matches tests/test_github_retarget_pr.py line ~425). Only fetch `all_open_prs` / print this when a block will actually be rendered.\n\nIMPLEMENTATION NOTES:\n- Add a new field `pr_description_intro_style: str` to `CodeHostingGitConfigKeys` in `git_machete/code_hosting.py` and set it in `git_machete/github.py` (value `machete.github.prDescriptionIntroStyle`) and `git_machete/gitlab.py` (value `machete.gitlab.mrDescriptionIntroStyle`). Read it in client.py via `self.__git.get_config_attr_or_none(key=spec.git_config_keys.pr_description_intro_style)` (default to `up-only`).\n- The early-return `if len(prs_for_base_branch) < 1: return ''` must become: return '' only when no block is renderable, i.e. style == 'none', or (style != 'full' and there is no base PR).\n- Keep changes focused on `__generate_text_to_prepend_to_pr_description` (you may add a small private helper method next to it). Do not alter `__get_path_from_pr_chain`, retarget logic, or remote selection.\n\nVERIFY: run the 4 target tests plus `tests/test_github_retarget_pr.py tests/test_gitlab_retarget_mr.py tests/test_github_create_pr.py tests/test_gitlab_create_mr.py`. Note: `test_github_retarget_pr_multiple_non_origin_remotes` and `test_gitlab_retarget_mr_multiple_non_origin_remotes` are expected to still fail due to remote-selection bugs owned by another agent - verify the remaining failure there is remote selection, not description rendering, and report its first failing assertion.\n\nReport back: files + line ranges changed, the 4 target test results, and any remaining failure with its diff."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me start by exploring the repository structure and the relevant files.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "I'll start by exploring the relevant files and tests.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call_0_10f311b2c9de1c9a",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && git log --oneline -5 && echo \"---\" && sed -n '2480,2620p' src/git_machete/client.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_1_13bcbc370924757d",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"pr_description_intro\\|description_intro\\|CodeHostingGitConfigKeys\\|prDescriptionIntro\" -r src/git_machete/ | head -50"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0_10f311b2c9de1c9a",
+     "content": "[exit 2]\n05a09df harness: tests for milestone 14\ne0a05a8 merge agents/e12_r.1\n1bf6cdf merge agents/e12_r.1.1\n773d343 e12:r.1.1: edit_file\n441f39a harness: tests for milestone 13\n---\nsed: can't read src/git_machete/client.py: No such file or directory\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_1_13bcbc370924757d",
+     "content": "[exit 0]\ngrep: src/git_machete/: No such file or directory\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me look at the repo structure.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_be803d7c813d4cd4afe6b67b83a9e81a",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && ls && echo \"---\" && find . -name client.py -not -path \"*/node_modules/*\" | head"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_be803d7c813d4cd4afe6b67b83a9e81a",
+     "content": "[exit 0]\nCONTRIBUTING.md\nISSUE_TEMPLATE.md\nLICENSE\nMANIFEST.in\nPACKAGES.md\nREADME.md\nRELEASE_NOTES.md\nblogs\nci\ncompletion\ndebian\ndocs\ngit_machete\ngraphics\nhook_samples\nmypy.ini\nrequirements\nsetup.py\nsnap\ntests\ntox.ini\n---\n./git_machete/client.py\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The repo root has git_machete directly, not src/git_machete. The tests run with PYTHONPATH=src:. Let me check.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_9ab0ad1b15d64394839dd7895a0029e7",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && ls src 2>/dev/null; sed -n '2480,2640p' git_machete/client.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_96b59d4453f145b2841688d070471eb3",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"pr_description_intro\\|description_intro\\|CodeHostingGitConfigKeys\\|prDescriptionIntro\\|get_path_from_pr_chain\" git_machete/*.py | head -50"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_9ab0ad1b15d64394839dd7895a0029e7",
+     "content": "[exit 0]\n                if is_matching_remote_url(domain, url) and \\\n                        OrganizationAndRepository.from_url(domain, url) == \\\n                        OrganizationAndRepository(org_from_config, repo_from_config):\n                    return OrganizationAndRepositoryAndRemote(org_from_config, repo_from_config, remote)\n            raise MacheteException(\n                f'Both `{organization_config_key}` and `{repository_config_key}` git config keys are defined, '\n                f'but no remote seems to correspond to `{org_from_config}/{repo_from_config}` '\n                f'({spec.organization_name}/{spec.repository_name}) on {spec.display_name}.\\n'\n                f'Consider pointing to the remote via `{remote_config_key}` config key')\n\n        remote_and_organization_and_repository_from_urls: Dict[str, OrganizationAndRepositoryAndRemote] = {\n            remote: OrganizationAndRepositoryAndRemote(oar.organization, oar.repository, remote) for remote, oar in (\n                (remote, OrganizationAndRepository.from_url(domain, url)) for remote, url in url_for_remote.items()\n            ) if oar\n        }\n\n        if not remote_and_organization_and_repository_from_urls:\n            raise MacheteException(\n                'Remotes are defined for this repository, but none of them '\n                f'seems to correspond to {spec.display_name} (see `git remote -v` for details).\\n'\n                f'It is possible that you are using a custom {spec.display_name} URL.\\n'\n                f'If that is the case, you can provide {spec.repository_name} information explicitly '\n                f'via some or all of git config keys: \\n'\n                f'{spec.git_config_keys.for_locating_repo_message()}\\n')\n\n        if len(remote_and_organization_and_repository_from_urls) == 1:\n            return remote_and_organization_and_repository_from_urls[list(remote_and_organization_and_repository_from_urls.keys())[0]]\n\n        if branch_used_for_tracking_data is not None:\n            remote_for_fetching_of_branch = self.__git.get_combined_remote_for_fetching_of_branch(\n                branch=branch_used_for_tracking_data,\n                remotes=list(remote_and_organization_and_repository_from_urls.keys()))\n            if remote_for_fetching_of_branch in remote_and_organization_and_repository_from_urls:\n                return remote_and_organization_and_repository_from_urls[remote_for_fetching_of_branch]\n\n        if 'origin' in remote_and_organization_and_repository_from_urls:\n            return remote_and_organization_and_repository_from_urls['origin']\n\n        raise MacheteException(\n            f'Multiple non-origin remotes correspond to {spec.display_name} in this repository: '\n            f'{\", \".join(remote_and_organization_and_repository_from_urls.keys())} -> aborting. \\n'\n            f'You can select the {spec.repository_name} by providing some or all of git config keys:\\n'\n            f'{spec.git_config_keys.for_locating_repo_message()}\\n')\n\n    START_GIT_MACHETE_GENERATED_COMMENT = '<!-- start git-machete generated -->'\n    END_GIT_MACHETE_GENERATED_COMMENT = '<!-- end git-machete generated -->'\n\n    def __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n\n        prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n        if len(prs_for_base_branch) < 1:\n            return ''\n        # For determining the PR chain, we need to fetch all PRs from the repo.\n        # We could just fetch them straight away... but this list can be quite long for commercial monorepos,\n        # esp. given that GitHub and GitLab limit the single page to 100 PRs (so multiple HTTP requests would be needed).\n        # As a slight optimization, let's fetch the full PR list only if the current PR has a base PR at all.\n        config = code_hosting_client._spec\n        display_name = config.display_name\n        pr_short_name = config.pr_short_name\n        print(f'Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} chain)... ', end='', flush=True)\n        all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n        print(fmt('<green><b>OK</b></green>'))\n        pr_path = self.__get_path_from_pr_chain(config, pr, all_open_prs)\n\n        prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n        prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n        current_date = utils.get_current_date()\n        prepend += f'## Full chain of {pr_short_name}s as of {current_date}\\n\\n'\n        for ancestor_pr in pr_path:\n            # This is Markdown content sent to the code-hosting server, so always use the Unicode arrow,\n            # regardless of whether the local terminal is in ASCII-only mode.\n            prepend += f'* {ancestor_pr.display_text(fmt=False)}:\\n  `{ancestor_pr.head}` \u2794 `{ancestor_pr.base}`\\n'\n        prepend += '\\n'\n        prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n        return prepend\n\n    def create_pull_request(\n            self,\n            spec: CodeHostingSpec,\n            *,\n            head: LocalBranchShortName,\n            opt_draft: bool,\n            opt_onto: Optional[LocalBranchShortName],\n            opt_title: Optional[str],\n            opt_yes: bool\n    ) -> None:\n        # first make sure that head branch is synced with remote\n        try:\n            self.__sync_before_creating_pr(spec, opt_onto=opt_onto, opt_yes=opt_yes)\n        except InteractionStopped:\n            return\n\n        base: Optional[LocalBranchShortName] = self.__up_branch.get(LocalBranchShortName.of(head))\n        if not base:\n            raise UnexpectedMacheteException(f'Could not determine {spec.base_branch_name} branch for {spec.pr_short_name}. '\n                                             f'Branch {bold(head)} is a root branch.')\n\n        domain = self.__derive_code_hosting_domain(spec)\n        head_org_repo_remote = self.__derive_org_repo_and_remote(spec, domain=domain, branch_used_for_tracking_data=head)\n        base_org_repo_remote = self.__derive_org_repo_and_remote(spec, domain=domain, branch_used_for_tracking_data=base)\n        if (head_org_repo_remote.organization, head_org_repo_remote.repository) != \\\n                (base_org_repo_remote.organization, base_org_repo_remote.repository):\n            warning, note = spec.pr_from_different_repository_messages(\n                base_branch=base,\n                base_org_repo=OrganizationAndRepository(base_org_repo_remote.organization, base_org_repo_remote.repository),\n                head_branch=head,\n                head_org_repo=OrganizationAndRepository(head_org_repo_remote.organization, head_org_repo_remote.repository))\n            warn(warning)\n            print(\"\")\n            print(note)\n            print(\"\")\n        code_hosting_client = spec.create_client(domain=domain, organization=base_org_repo_remote.organization,\n                                                 repository=base_org_repo_remote.repository)\n        self.__git.fetch_remote(base_org_repo_remote.remote)\n        base_branch_found_on_remote = '/'.join([base_org_repo_remote.remote, base]) in self.__git.get_remote_branches()\n        print(fmt(f\"Checking if {spec.base_branch_name} branch {bold(base)} exists in {bold(base_org_repo_remote.remote)} remote... \"\n                  + ('<green>YES</green>' if base_branch_found_on_remote else '<red>NO</red>')))\n        if not base_branch_found_on_remote:\n            self.__handle_untracked_branch(\n                branch=base,\n                new_remote=base_org_repo_remote.remote,\n                is_called_from_traverse=False,\n                is_called_from_code_hosting=True,\n                opt_push_tracked=False,\n                opt_push_untracked=True,\n                opt_yes=opt_yes)\n\n        current_user: Optional[str] = code_hosting_client.get_current_user_login()\n        debug(f'organization is {base_org_repo_remote.organization}, repository is {base_org_repo_remote.repository}')\n        debug(f'current {spec.display_name} user is ' + (current_user or '<none>'))\n\n        fork_point = self.fork_point(head, use_overrides=True)\n        commits: List[GitLogEntry] = self.__git.get_commits_between(fork_point, head)\n\n        if opt_title:\n            title = opt_title\n        else:\n            # git-machete can still see an empty range of unique commits (e.g. in case of yellow edge)\n            # even though code hosting may see a non-empty range.\n            # Let's use branch name as a fallback for PR title in such case.\n            title = commits[0].subject if commits else head\n\n        force_description_from_commit_message = self.__git.get_boolean_config_attr(\n            key=spec.git_config_keys.force_description_from_commit_message, default_value=False)\n        if force_description_from_commit_message:\n            description = self.__git.get_commit_data(commits[0].hash, GitFormatPatterns.MESSAGE_BODY) if commits else ''\n        else:\n            machete_description_path = self.__git.get_main_git_subpath('info', 'description')\n            pr_description_path = os.path.join(self.__git.get_root_dir(), *spec.pr_description_path)\n            if os.path.isfile(machete_description_path):\n                description = utils.slurp_file(machete_description_path)\n            elif os.path.isfile(pr_description_path):\n                description = utils.slurp_file(pr_description_path)\n            else:\n                description = self.__git.get_commit_data(commits[0].hash, GitFormatPatterns.MESSAGE_BODY) if commits else ''\n\n        ok_str = '<green><b>OK</b></green>'\n        print(f'Creating a {\"draft \" if opt_draft else \"\"}{spec.pr_short_name} from {bold(head)} to {bold(base)}... ', end='', flush=True)\n\n        pr: PullRequest = code_hosting_client.create_pull_request(head=head, base=base, title=title,\n                                                                  description=description, draft=opt_draft)\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_96b59d4453f145b2841688d070471eb3",
+     "content": "[exit 0]\ngit_machete/client.py:2156:            path: List[PullRequest] = self.__get_path_from_pr_chain(spec, pr, all_open_prs)\ngit_machete/client.py:2188:    def __get_path_from_pr_chain(spec: CodeHostingSpec, original_pr: PullRequest, all_open_prs: List[PullRequest]) -> List[PullRequest]:\ngit_machete/client.py:2542:        pr_path = self.__get_path_from_pr_chain(config, pr, all_open_prs)\ngit_machete/code_hosting.py:78:class CodeHostingGitConfigKeys(NamedTuple):\ngit_machete/code_hosting.py:104:    git_config_keys: CodeHostingGitConfigKeys\ngit_machete/github.py:12:from .code_hosting import (CodeHostingClient, CodeHostingGitConfigKeys,\ngit_machete/github.py:175:            git_config_keys=CodeHostingGitConfigKeys(\ngit_machete/gitlab.py:13:                                      CodeHostingGitConfigKeys,\ngit_machete/gitlab.py:130:            git_config_keys=CodeHostingGitConfigKeys(\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me look at the code_hosting.py config keys, github.py, gitlab.py, and the __get_path_from_pr_chain function. Also read the test files carefully.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_67344bf45a0c4b2dae2700394a9715b8",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 130,
+      "path": "git_machete/code_hosting.py",
+      "start_line": 70
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_2d714bf7ea3948ad83c0a9986dfbe12a",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 2230,
+      "path": "git_machete/client.py",
+      "start_line": 2100
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_67344bf45a0c4b2dae2700394a9715b8",
+     "content": "   70      ]\n   71  \n   72  \n   73  def is_matching_remote_url(domain: str, url: str) -> bool:\n   74      url = url if url.endswith('.git') else url + '.git'\n   75      return any((re.match(pattern, url) for pattern in remote_url_patterns(domain)))\n   76  \n   77  \n   78  class CodeHostingGitConfigKeys(NamedTuple):\n   79      domain: str\n   80      organization: str\n   81      repository: str\n   82      remote: str\n   83      annotate_with_urls: str\n   84      force_description_from_commit_message: str\n   85  \n   86      def for_locating_repo_message(self) -> str:\n   87          return f\"`{self.domain}`, `{self.organization}`, `{self.repository}`, `{self.remote}`\"\n   88  \n   89  \n   90  class CodeHostingSpec(NamedTuple):\n   91      base_branch_name: str\n   92      client_class: type\n   93      default_domain: str\n   94      display_name: str\n   95      git_machete_command: str\n   96      head_branch_name: str\n   97      organization_name: str\n   98      pr_description_path: List[str]\n   99      pr_full_name: str\n  100      pr_ordinal_char: str\n  101      pr_short_name: str\n  102      repository_name: str\n  103      token_providers_message: str\n  104      git_config_keys: CodeHostingGitConfigKeys\n  105  \n  106      def __str__(self) -> str:\n  107          return f\"CodeHostingSpec({self.display_name})\"\n  108  \n  109      def create_client(self, domain: str, organization: str, repository: str) -> \"CodeHostingClient\":\n  110          return self.client_class(self, domain=domain, organization=organization, repository=repository)  # type: ignore[no-any-return]\n  111  \n  112      def pr_short_name_with_article(self) -> str:\n  113          # \"MR\" is pronounced \"em-arr\" (hence \"an MR\"), while \"PR\" is pronounced \"pee-arr\" (hence \"a PR\").\n  114          article = \"an\" if self.pr_short_name[0] in \"AEFHILMNORSX\" else \"a\"\n  115          return f\"{article} {self.pr_short_name}\"\n  116  \n  117      def pr_from_different_repository_messages(\n  118              self,\n  119              *,\n  120              base_branch: str,\n  121              base_org_repo: OrganizationAndRepository,\n  122              head_branch: str,\n  123              head_org_repo: OrganizationAndRepository\n  124      ) -> Tuple[str, str]:\n  125          base_org_repo_text = f\"{bold(base_org_repo.organization)}/{bold(base_org_repo.repository)}\"\n  126          head_org_repo_text = f\"{bold(head_org_repo.organization)}/{bold(head_org_repo.repository)}\"\n  127          warning = (\n  128              f\"{self.base_branch_name.capitalize()} branch {bold(base_branch)} lives in {base_org_repo_text} \"\n  129              f\"{self.repository_name},\\n\"\n  130              f\"while {self.head_branch_name} branch {bold(head_branch)} lives in {head_org_repo_text} \"",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_2d714bf7ea3948ad83c0a9986dfbe12a",
+     "content": " 2100          org_repo_remote = self.__derive_org_repo_and_remote(spec, domain=domain)\n 2101          code_hosting_client = spec.create_client(domain=domain, organization=org_repo_remote.organization,\n 2102                                                   repository=org_repo_remote.repository)\n 2103  \n 2104          current_user: Optional[str] = code_hosting_client.get_current_user_login()\n 2105          if not current_user and mine:\n 2106              msg = (f\"Could not determine current user name, please check that the {spec.display_name} API token provided by one of the: \"\n 2107                     f\"{spec.token_providers_message}is valid.\")\n 2108              if fail_on_missing_current_user_for_my_opened_prs:\n 2109                  raise MacheteException(msg)\n 2110              else:\n 2111                  warn(msg)\n 2112                  return\n 2113          print(f'Checking for open {spec.display_name} {spec.pr_short_name}s... ', end='', flush=True)\n 2114          all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n 2115          print(fmt('<green><b>OK</b></green>'))\n 2116  \n 2117          applicable_prs: List[PullRequest] = self.__get_applicable_pull_requests(\n 2118              pr_numbers, all_opened_prs=all_open_prs, code_hosting_client=code_hosting_client,\n 2119              all=all, mine=mine, by=by, user=current_user)\n 2120  \n 2121          debug(f'organization is {org_repo_remote.organization}, repository is {org_repo_remote.repository}')\n 2122          self.__git.fetch_remote(org_repo_remote.remote)\n 2123  \n 2124          pr: Optional[PullRequest] = None\n 2125          prs_on_checkout_paths: Dict[int, PullRequest] = {}  # keyed by PR number to deduplicate\n 2126          for pr in sorted(applicable_prs, key=lambda x: x.number):\n 2127              head_org_repo_and_git_url = code_hosting_client.get_org_repo_and_git_url_by_repo_id_or_none(pr.head_repo_id)\n 2128              if head_org_repo_and_git_url:\n 2129                  head_org = head_org_repo_and_git_url.organization  # explicit access to attributes to satisfy vulture\n 2130                  head_repo = head_org_repo_and_git_url.repository\n 2131                  head_repo_git_url = head_org_repo_and_git_url.git_url\n 2132                  head_org_and_repo = OrganizationAndRepository(head_org, head_repo)\n 2133                  if '/'.join([org_repo_remote.remote, pr.head]) not in self.__git.get_remote_branches():\n 2134                      remote_already_added: Optional[str] = self.__get_remote_name_for_org_and_repo(domain, head_org_and_repo)\n 2135                      if remote_already_added:\n 2136                          remote_to_fetch = remote_already_added\n 2137                      else:\n 2138                          remote_to_fetch = head_org\n 2139                          if remote_to_fetch not in self.__git.get_remotes():\n 2140                              self.__git.add_remote(remote_to_fetch, head_repo_git_url)\n 2141                      if org_repo_remote.remote != remote_to_fetch:\n 2142                          self.__git.fetch_remote(remote_to_fetch)\n 2143                      if '/'.join([remote_to_fetch, pr.head]) not in self.__git.get_remote_branches():\n 2144                          raise MacheteException(\n 2145                              f\"Could not check out {pr.display_text()} \"\n 2146                              f\"because branch {bold(pr.head)} is already deleted from {bold(remote_to_fetch)}.\")\n 2147              else:\n 2148                  warn(f'{pr.display_text()} comes from fork and its {spec.repository_name} is already deleted. '\n 2149                       f'No remote tracking data will be set up for {bold(pr.head)} branch.')\n 2150                  self.__git.fetch_ref(org_repo_remote.remote, f'{code_hosting_client.get_ref_name_for_pull_request(pr.number)}:{pr.head}')\n 2151                  self.__git.checkout(LocalBranchShortName.of(pr.head))\n 2152              if pr.state in ('closed', 'merged'):\n 2153                  warn(f'{pr.display_text()} is already closed.')\n 2154              debug(f'found {pr}')\n 2155  \n 2156              path: List[PullRequest] = self.__get_path_from_pr_chain(spec, pr, all_open_prs)\n 2157              prs_on_checkout_paths.update((pr_on_path.number, pr_on_path) for pr_on_path in path)\n 2158              reversed_path: List[PullRequest] = path[::-1]  # need to add from root downwards\n 2159              if reversed_path[0].base not in self.managed_branches:\n 2160                  self.add(\n 2161                      branch=LocalBranchShortName.of(reversed_path[0].base),\n 2162                      opt_as_first_child=False,\n 2163                      opt_as_root=True,\n 2164                      opt_onto=None,\n 2165                      opt_yes=True,\n 2166                      verbose=False,\n 2167                      switch_head_if_new_branch=False)\n 2168              for pr_on_path in reversed_path:\n 2169                  if pr_on_path.head not in self.managed_branches:\n 2170                      self.add(\n 2171                          branch=LocalBranchShortName.of(pr_on_path.head),\n 2172                          opt_onto=LocalBranchShortName.of(pr_on_path.base),\n 2173                          opt_as_first_child=False,\n 2174                          opt_as_root=False,\n 2175                          opt_yes=True,\n 2176                          verbose=False,\n 2177                          switch_head_if_new_branch=False)\n 2178                      print(fmt(f\"{pr_on_path.display_text()} checked out at local branch {bold(pr_on_path.head)}\"))\n 2179  \n 2180          debug(f'Current {spec.display_name} user is ' + (current_user or '<none>'))\n 2181          # `--all` annotates every open PR, while specific PRs (or --mine/--by) only annotate the branches on the checked-out PR chains.\n 2182          prs_to_annotate = all_open_prs if all else list(prs_on_checkout_paths.values())\n 2183          self.__sync_annotations_to_branch_layout_file(spec, prs_to_annotate, current_user=current_user, include_urls=False, verbose=False)\n 2184          if len(applicable_prs) == 1:\n 2185              self.__git.checkout(LocalBranchShortName.of(pr.head))\n 2186  \n 2187      @staticmethod\n 2188      def __get_path_from_pr_chain(spec: CodeHostingSpec, original_pr: PullRequest, all_open_prs: List[PullRequest]) -> List[PullRequest]:\n 2189          visited_head_branches: List[str] = [original_pr.head]\n 2190          path: List[PullRequest] = [original_pr]\n 2191          pr_base: Optional[str] = original_pr.base\n 2192          while pr_base:\n 2193              if pr_base in visited_head_branches:\n 2194                  raise MacheteException(f\"There is a cycle between {spec.display_name} {spec.pr_short_name}s: \" +\n 2195                                         \" -> \".join(visited_head_branches + [pr_base]))\n 2196              visited_head_branches += [pr_base]\n 2197              pr = utils.find_or_none(lambda x: x.head == pr_base, all_open_prs)\n 2198              if pr is not None and pr.base == pr.head:\n 2199                  # A self-referential PR (e.g. `main` -> `main`) is not a real link in the chain,\n 2200                  # so stop the walk here rather than reporting a cycle.\n 2201                  break\n 2202              path = (path + [pr]) if pr else path\n 2203              pr_base = pr.base if pr else None\n 2204          return path\n 2205  \n 2206      @staticmethod\n 2207      def __get_applicable_pull_requests(\n 2208              pr_numbers: Optional[List[int]],\n 2209              all_opened_prs: List[PullRequest],\n 2210              code_hosting_client: CodeHostingClient,\n 2211              all: bool,\n 2212              mine: bool,\n 2213              by: Optional[str],\n 2214              user: Optional[str]\n 2215      ) -> List[PullRequest]:\n 2216          result: List[PullRequest] = []\n 2217          spec = code_hosting_client._spec\n 2218          if pr_numbers:\n 2219              for pr_number in pr_numbers:\n 2220                  pr: Optional[PullRequest] = utils.find_or_none(lambda x: x.number == pr_number, all_opened_prs)\n 2221                  if pr:\n 2222                      result.append(pr)\n 2223                  else:\n 2224                      pr = code_hosting_client.get_pull_request_by_number_or_none(pr_number)\n 2225                      if pr:\n 2226                          result.append(pr)\n 2227                      else:\n 2228  \n 2229                          raise MacheteException(f\"{spec.pr_short_name} {spec.pr_ordinal_char}{bold(str(pr_number))} \"\n 2230                                                 f\"is not found in {spec.repository_name} \"",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me read the test files carefully. Start with test_github_create_pr.py and test_gitlab_create_mr.py.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_a16d7e659fc5421fa93d1002dda9d4bc",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"test_github_create_pr\\b\\|test_github_create_pr_for_chain_in_description\\|Chain of upstream\\|Based on\\|THIS ONE\\|start git-machete\\|end git-machete\\|Checking for open\" tests/test_github_create_pr.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_b42fcc5ddb704e0bac902f9ad499a252",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"test_gitlab_create_mr\\b\\|test_gitlab_create_mr_for_chain_in_description\\|Chain of upstream\\|Based on\\|THIS ONE\\|start git-machete\\|end git-machete\\|Checking for open\" tests/test_gitlab_create_mr.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_a16d7e659fc5421fa93d1002dda9d4bc",
+     "content": "[exit 0]\n26:    def test_github_create_pr(self, mocker: MockerFixture) -> None:\n147:            Checking for open GitHub PRs (to determine PR chain)... OK\n158:            <!-- start git-machete generated -->\n160:            # Based on PR #3\n162:            ## Chain of upstream PRs as of 2023-12-31\n167:              * **PR #5 (THIS ONE)**:\n170:            <!-- end git-machete generated -->\n325:    def test_github_create_pr_for_chain_in_description(self, mocker: MockerFixture) -> None:\n364:            <!-- start git-machete generated -->\n366:            # Based on PR #2\n368:            ## Chain of upstream PRs as of 2023-12-31\n376:                * **PR #3 (THIS ONE)**:\n379:            <!-- end git-machete generated -->\n388:            <!-- start git-machete generated -->\n390:            # Based on PR #3\n392:            ## Chain of upstream PRs as of 2023-12-31\n403:                  * **PR #4 (THIS ONE)**:\n406:            <!-- end git-machete generated -->\n590:        Checking for open GitHub PRs (to determine PR chain)... OK\n603:            <!-- start git-machete generated -->\n605:            # Based on PR #15\n607:            ## Chain of upstream PRs as of 2023-12-31\n612:              * **PR #16 (THIS ONE)**:\n615:            <!-- end git-machete generated -->\n653:        Checking for open GitHub PRs (to determine PR chain)... OK\n691:        Checking for open GitHub PRs (to determine PR chain)... OK\n713:        Checking for open GitHub PRs (to determine PR chain)... OK\n744:        Checking for open GitHub PRs (to determine PR chain)... OK\n776:        Checking for open GitHub PRs (to determine PR chain)... OK\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_b42fcc5ddb704e0bac902f9ad499a252",
+     "content": "[exit 0]\n25:    def test_gitlab_create_mr(self, mocker: MockerFixture) -> None:\n146:            Checking for open GitLab MRs (to determine MR chain)... OK\n157:            <!-- start git-machete generated -->\n159:            # Based on MR !3\n161:            ## Chain of upstream MRs as of 2023-12-31\n166:              * **MR !5 (THIS ONE)**:\n169:            <!-- end git-machete generated -->\n320:    def test_gitlab_create_mr_for_chain_in_description(self, mocker: MockerFixture) -> None:\n368:            <!-- start git-machete generated -->\n370:            # Based on MR !2\n372:            ## Chain of upstream MRs & tree of downstream MRs as of 2023-12-31\n380:                * **MR !4 (THIS ONE)**:\n386:            <!-- end git-machete generated -->\n570:        Checking for open GitLab MRs (to determine MR chain)... OK\n583:            <!-- start git-machete generated -->\n585:            # Based on MR !15\n587:            ## Chain of upstream MRs as of 2023-12-31\n592:              * **MR !16 (THIS ONE)**:\n595:            <!-- end git-machete generated -->\n633:        Checking for open GitLab MRs (to determine MR chain)... OK\n671:        Checking for open GitLab MRs (to determine MR chain)... OK\n693:        Checking for open GitLab MRs (to determine MR chain)... OK\n724:        Checking for open GitLab MRs (to determine MR chain)... OK\n756:        Checking for open GitLab MRs (to determine MR chain)... OK\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call_146eae530588463da3c3d552c34d3e71",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 200,
+      "path": "tests/test_github_create_pr.py",
+      "start_line": 26
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_146eae530588463da3c3d552c34d3e71",
+     "content": "   26      def test_github_create_pr(self, mocker: MockerFixture) -> None:\n   27          self.patch_symbol(mocker, 'builtins.input', mock_input_returning_y)\n   28          self.patch_symbol(mocker, 'git_machete.github.GitHubToken.for_domain', mock_github_token_for_domain_fake)\n   29          self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)\n   30          self.patch_symbol(mocker, 'git_machete.utils.get_current_date', lambda: '2023-12-31')\n   31          github_api_state = self.github_api_state_for_test_create_pr()\n   32          self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(github_api_state))\n   33  \n   34          (\n   35              self.repo_sandbox.new_branch(\"root\")\n   36                  .commit(\"initial commit\")\n   37                  .new_branch(\"develop\")\n   38                  .commit(\"first commit\")\n   39                  .new_branch(\"allow-ownership-link\")\n   40                  .commit(\"Enable ownership links\")\n   41                  .push()\n   42                  .new_branch(\"build-chain\")\n   43                  .commit(\"Build arbitrarily long chains of PRs\")\n   44                  .check_out(\"allow-ownership-link\")\n   45                  .commit(\"fixes\")\n   46                  .check_out(\"develop\")\n   47                  .commit(\"Other develop commit\")\n   48                  .push()\n   49                  .new_branch(\"call-ws\")\n   50                  .commit(\"Call web service\")\n   51                  .commit(\"1st round of fixes\")\n   52                  .push()\n   53                  .new_branch(\"drop-constraint\")\n   54                  .commit(\"Drop unneeded SQL constraints\")\n   55                  .check_out(\"call-ws\")\n   56                  .commit(\"2nd round of fixes\")\n   57                  .check_out(\"root\")\n   58                  .new_branch(\"master\")\n   59                  .commit(\"Master commit\")\n   60                  .push()\n   61                  .new_branch(\"hotfix/add-trigger\")\n   62                  .commit(\"HOTFIX Add the trigger\")\n   63                  .push()\n   64                  .amend_commit(\"HOTFIX Add the trigger (amended)\")\n   65                  .new_branch(\"ignore-trailing\")\n   66                  .commit(\"Ignore trailing data\")\n   67                  .sleep(1)\n   68                  .amend_commit(\"Ignore trailing data (amended)\")\n   69                  .push()\n   70                  .reset_to(\"ignore-trailing@{1}\")  # noqa: FS003\n   71                  .delete_branch(\"root\")\n   72                  .new_branch('chore/fields')\n   73                  .commit(\"remove outdated fields\")\n   74                  .check_out(\"call-ws\")\n   75                  .add_remote('new_origin', 'https://github.com/user/repo.git')\n   76          )\n   77          body: str = \\\n   78              \"\"\"\n   79              master\n   80                  hotfix/add-trigger\n   81                      ignore-trailing  PR #3\n   82                          chore/fields\n   83              develop\n   84                  allow-ownership-link\n   85                      build-chain\n   86                  call-ws\n   87                      drop-constraint\n   88              \"\"\"\n   89          rewrite_branch_layout_file(body)\n   90  \n   91          launch_command(\"github\", \"create-pr\")\n   92          # ahead of origin state, push is advised and accepted\n   93          assert_success(\n   94              ['status'],\n   95              \"\"\"\n   96              master\n   97              |\n   98              o-hotfix/add-trigger (diverged from origin)\n   99                |\n  100                o-ignore-trailing  PR #3 (diverged from & older than origin)\n  101                  |\n  102                  o-chore/fields (untracked)\n  103  \n  104              develop\n  105              |\n  106              x-allow-ownership-link (ahead of origin)\n  107              | |\n  108              | x-build-chain (untracked)\n  109              |\n  110              o-call-ws *  PR #4 (some_other_user)\n  111                |\n  112                x-drop-constraint (untracked)\n  113              \"\"\",\n  114          )\n  115  \n  116          # untracked state (can only create PR when branch is pushed)\n  117          self.repo_sandbox.check_out('chore/fields')\n  118  \n  119          self.repo_sandbox.write_to_file(\".git/info/milestone\", \"42\")\n  120          self.repo_sandbox.write_to_file(\".git/info/reviewers\", \"foo\\n\\nbar\")\n  121          self.repo_sandbox.write_to_file(\".github/pull_request_template.md\", \"# PR title\\n## Summary\\n## Test plan\\n\")\n  122          assert_success(\n  123              [\"github\", \"create-pr\", \"--draft\"],\n  124              \"\"\"\n  125              Push untracked branch chore/fields to origin? (y, Q)\n  126  \n  127                master\n  128                |\n  129                o-hotfix/add-trigger (diverged from origin)\n  130                  |\n  131                  o-ignore-trailing  PR #3 (diverged from & older than origin)\n  132                    |\n  133                    o-chore/fields *\n  134  \n  135                develop\n  136                |\n  137                x-allow-ownership-link (ahead of origin)\n  138                | |\n  139                | x-build-chain (untracked)\n  140                |\n  141                o-call-ws  PR #4 (some_other_user)\n  142                  |\n  143                  x-drop-constraint (untracked)\n  144  \n  145              Checking if base branch ignore-trailing exists in origin remote... YES\n  146              Creating a draft PR from chore/fields to ignore-trailing... OK, see www.github.com\n  147              Checking for open GitHub PRs (to determine PR chain)... OK\n  148              Updating description of PR #5 to include the chain of PRs... OK\n  149              Setting milestone of PR #5 to 42... OK\n  150              Adding github_user as assignee to PR #5... OK\n  151              Adding foo, bar as reviewers to PR #5... OK\n  152              \"\"\"\n  153          )\n  154          pr = github_api_state.get_pull_by_number(5)\n  155          assert pr is not None\n  156          assert pr['title'] == 'remove outdated fields'\n  157          assert pr['body'] == textwrap.dedent('''\n  158              <!-- start git-machete generated -->\n  159  \n  160              # Based on PR #3\n  161  \n  162              ## Chain of upstream PRs as of 2023-12-31\n  163  \n  164              * PR #3:\n  165                `hotfix/add-trigger` \u2190 `ignore-trailing`\n  166  \n  167                * **PR #5 (THIS ONE)**:\n  168                  `ignore-trailing` \u2190 `chore/fields`\n  169  \n  170              <!-- end git-machete generated -->\n  171  \n  172              # PR title\n  173              ## Summary\n  174              ## Test plan\n  175          ''')[1:]\n  176          assert pr['draft'] is True\n  177          assert pr['milestone'] == '42'\n  178          assert pr['assignees'] == ['github_user']\n  179          assert pr['reviewers'] == ['foo', 'bar']\n  180  \n  181          assert_success(\n  182              ['status'],\n  183              \"\"\"\n  184              master\n  185              |\n  186              o-hotfix/add-trigger (diverged from origin)\n  187                |\n  188                o-ignore-trailing  PR #3 (diverged from & older than origin)\n  189                  |\n  190                  o-chore/fields *  PR #5 (some_other_user)\n  191  \n  192              develop\n  193              |\n  194              x-allow-ownership-link (ahead of origin)\n  195              | |\n  196              | x-build-chain (untracked)\n  197              |\n  198              o-call-ws  PR #4 (some_other_user)\n  199                |\n  200                x-drop-constraint (untracked)",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me look at the raw bytes for this section to understand indentation exactly. Let me get line numbers 157-171 with cat -A perhaps.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_7719793f48614519ab0e210388462864",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && sed -n '157,171p' tests/test_github_create_pr.py | cat -A"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_83c0d76d52404223999f4742bf487ae0",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && sed -n '360,410p' tests/test_github_create_pr.py | cat -A"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_7719793f48614519ab0e210388462864",
+     "content": "[exit 0]\n        assert pr['body'] == textwrap.dedent('''$\n            <!-- start git-machete generated -->$\n$\n            # Based on PR #3$\n$\n            ## Chain of upstream PRs as of 2023-12-31$\n$\n            * PR #3:$\n              `hotfix/add-trigger` M-bM-^FM-^P `ignore-trailing`$\n$\n              * **PR #5 (THIS ONE)**:$\n                `ignore-trailing` M-bM-^FM-^P `chore/fields`$\n$\n            <!-- end git-machete generated -->$\n$\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_83c0d76d52404223999f4742bf487ae0",
+     "content": "[exit 0]\n        launch_command(\"github\", \"create-pr\")$\n        pr = github_api_state.get_pull_by_number(3)$\n        assert pr is not None$\n        assert pr['body'] == textwrap.dedent('''$\n            <!-- start git-machete generated -->$\n$\n            # Based on PR #2$\n$\n            ## Chain of upstream PRs as of 2023-12-31$\n$\n            * PR #1:$\n              `develop` M-bM-^FM-^P `allow-ownership-link`$\n$\n              * PR #2:$\n                `allow-ownership-link` M-bM-^FM-^P `build-chain`$\n$\n                * **PR #3 (THIS ONE)**:$\n                  `build-chain` M-bM-^FM-^P `call-ws`$\n$\n            <!-- end git-machete generated -->$\n        ''')[1:]$\n$\n        self.repo_sandbox.write_to_file(\".github/pull_request_template.md\", \"# PR title\\n## Summary\\n## Test plan\\n\")$\n        self.repo_sandbox.check_out(\"drop-constraint\")$\n        launch_command(\"github\", \"create-pr\", \"--yes\")$\n        pr = github_api_state.get_pull_by_number(4)$\n        assert pr is not None$\n        assert pr['body'] == textwrap.dedent('''$\n            <!-- start git-machete generated -->$\n$\n            # Based on PR #3$\n$\n            ## Chain of upstream PRs as of 2023-12-31$\n$\n            * PR #1:$\n              `develop` M-bM-^FM-^P `allow-ownership-link`$\n$\n              * PR #2:$\n                `allow-ownership-link` M-bM-^FM-^P `build-chain`$\n$\n                * PR #3:$\n                  `build-chain` M-bM-^FM-^P `call-ws`$\n$\n                  * **PR #4 (THIS ONE)**:$\n                    `call-ws` M-bM-^FM-^P `drop-constraint`$\n$\n            <!-- end git-machete generated -->$\n$\n            # PR title$\n            ## Summary$\n            ## Test plan$\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me look at test_gitlab_create_mr.py for full style example. Lines around 320-390.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_ec4b5e0ad19d41dea6a392da5f666c81",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && sed -n '320,400p' tests/test_gitlab_create_mr.py | cat -A"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_a591124012a44bd184ac9bf56911bfa0",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && sed -n '140,175p' tests/test_gitlab_create_mr.py | cat -A"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_ec4b5e0ad19d41dea6a392da5f666c81",
+     "content": "[exit 0]\n    def test_gitlab_create_mr_for_chain_in_description(self, mocker: MockerFixture) -> None:$\n        self.patch_symbol(mocker, 'git_machete.gitlab.GitLabToken.for_domain', mock_gitlab_token_for_domain_fake)$\n        self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)$\n        gitlab_api_state = self.gitlab_api_state_for_test_create_mr_for_chain_in_description()$\n        self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(gitlab_api_state))$\n        self.patch_symbol(mocker, 'git_machete.utils.get_current_date', lambda: '2023-12-31')$\n$\n        ($\n            self.repo_sandbox$\n            .new_branch(\"develop\")$\n            .commit(\"first commit\")$\n            .new_branch(\"allow-ownership-link\")$\n            .commit(\"Enable ownership links\")$\n            .push()$\n            .new_branch(\"build-chain\")$\n            .commit(\"Build arbitrarily long chains of MRs\")$\n            .push()$\n            .new_branch(\"call-ws\")$\n            .commit(\"Call web service\")$\n            .push()$\n            .new_branch(\"drop-constraint\")$\n            .commit(\"Drop unneeded SQL constraints\")$\n            .push()$\n        )$\n        body: str = \\$\n            \"\"\"$\n            develop$\n                allow-ownership-link  MR !1$\n                    build-chain  MR !2$\n                        call-ws$\n                            drop-constraint$\n            \"\"\"$\n        rewrite_branch_layout_file(body)$\n$\n        self.repo_sandbox.check_out(\"drop-constraint\")$\n        launch_command(\"gitlab\", \"create-mr\", \"--yes\")$\n        pr = gitlab_api_state.get_mr_by_number(3)$\n        assert pr is not None$\n        assert pr['description'] == ''  # no chain at this moment$\n$\n        self.repo_sandbox.write_to_file(\".gitlab/merge_request_templates/Default.md\", \"# MR title\\n## Summary\\n## Test plan\\n\")$\n        self.repo_sandbox.set_git_config_key(\"machete.gitlab.mrDescriptionIntroStyle\", \"full\")$\n$\n        self.repo_sandbox.check_out(\"call-ws\")$\n        launch_command(\"gitlab\", \"create-mr\")$\n        pr = gitlab_api_state.get_mr_by_number(4)$\n        assert pr is not None$\n        assert pr['description'] == textwrap.dedent('''$\n            <!-- start git-machete generated -->$\n$\n            # Based on MR !2$\n$\n            ## Chain of upstream MRs & tree of downstream MRs as of 2023-12-31$\n$\n            * MR !1:$\n              `develop` M-bM-^FM-^P `allow-ownership-link`$\n$\n              * MR !2:$\n                `allow-ownership-link` M-bM-^FM-^P `build-chain`$\n$\n                * **MR !4 (THIS ONE)**:$\n                  `build-chain` M-bM-^FM-^P `call-ws`$\n$\n                    * MR !3:$\n                      `call-ws` M-bM-^FM-^P `drop-constraint`$\n$\n            <!-- end git-machete generated -->$\n$\n            # MR title$\n            ## Summary$\n            ## Test plan$\n        ''')[1:]$\n$\n    @staticmethod$\n    def gitlab_api_state_for_test_create_mr_missing_base_branch_on_remote() -> MockGitLabAPIState:$\n        return MockGitLabAPIState.with_mrs($\n            mock_mr_json(head='chore/redundant_checks', base='restrict_access', number=18)$\n        )$\n$\n    def test_gitlab_create_mr_missing_base_branch_on_remote(self, mocker: MockerFixture) -> None:$\n        self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)$\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_a591124012a44bd184ac9bf56911bfa0",
+     "content": "[exit 0]\n              o-call-ws  MR !4 (some_other_user)$\n                |$\n                x-drop-constraint (untracked)$\n$\n            Checking if target branch ignore-trailing exists in origin remote... YES$\n            Creating a draft MR from chore/fields to ignore-trailing... OK, see www.gitlab.com$\n            Checking for open GitLab MRs (to determine MR chain)... OK$\n            Updating description of MR !5 to include the chain of MRs... OK$\n            Setting milestone of MR !5 to 42... OK$\n            Adding gitlab_user as assignee to MR !5... OK$\n            Adding foo, bar as reviewers to MR !5... OK$\n            \"\"\"$\n        )$\n        pr = gitlab_api_state.get_mr_by_number(5)$\n        assert pr is not None$\n        assert pr['title'] == 'Draft: remove outdated fields'$\n        assert pr['description'] == textwrap.dedent('''$\n            <!-- start git-machete generated -->$\n$\n            # Based on MR !3$\n$\n            ## Chain of upstream MRs as of 2023-12-31$\n$\n            * MR !3:$\n              `hotfix/add-trigger` M-bM-^FM-^P `ignore-trailing`$\n$\n              * **MR !5 (THIS ONE)**:$\n                `ignore-trailing` M-bM-^FM-^P `chore/fields`$\n$\n            <!-- end git-machete generated -->$\n$\n            # MR title$\n            ## Summary$\n            ## Test plan$\n        ''')[1:]$\n        assert pr['milestone_id'] == '42'$\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Interesting - the full style example for gitlab: The tree includes MR !1, MR !2 (upstream), MR !4 THIS ONE, then MR !3 downstream at indent 8 (which is THIS ONE's indent (4) + 4 = 8). Let me count indents in the raw output:\n\n```\n* MR !1:$              -> indent 0\n  `develop` ...$       -> indent 2\n$                      (blank)\n  * MR !2:$            -> indent 2\n    `allow-ownership-link` ...$  -> indent 4\n$\n    * **MR !4 (THIS ONE)**:$   -> indent 4\n      `build-chain` ...$       -> indent 6\n$\n        * MR !3:$              -> indent 8\n          `call-ws` ...$       -> indent 10\n$\n<!-- end... -->\n```\n\nWait, the test output shows 4 spaces before `* **MR !4 (THIS ONE)**` but the textwrap.dedent removes leading whitespace common... Let me carefully parse. In the test source the string literal is indented by 12 spaces (inside textwrap.dedent). Then dedent removes the common leading whitespace. But wait, this is textwrap.dedent on a triple-quoted string starting with a newline. The first line is empty, so it doesn't count. The common prefix among non-empty lines: `* MR !1:` has... let me count from the cat -A output: `            * MR !1:$` \u2014 12 spaces. Then `              \\`develop\\`...$` \u2014 14 spaces. `                * **MR !4 (THIS ONE)**:$` \u2014 16 spaces. etc.\n\ntextwrap.dedent finds the longest common leading whitespace among all non-blank lines. The line `<!-- start...` has 12 spaces, `* MR !1:` 12 spaces. So common prefix = 12 spaces. Dedent removes 12 \u2192 `* MR !1:` at 0.\n\nWait but line 372 `## Chain of upstream MRs & tree...` also 12 spaces. So min indent is 12. Then [1:] removes the leading newline. So final string:\n```\n<!-- start git-machete generated -->\n\n# Based on MR !2\n\n## Chain of upstream MRs & tree of downstream MRs as of 2023-12-31\n\n* MR !1:\n  `develop` \u2190 `allow-ownership-link`\n\n  * MR !2:\n    `allow-ownership-link` \u2190 `build-chain`\n\n    * **MR !4 (THIS ONE)**:\n      `build-chain` \u2190 `call-ws`\n\n        * MR !3:\n          `call-ws` \u2190 `drop-constraint`\n\n<!-- end git-machete generated -->\n\n# MR title\n...\n```\n\nHmm wait, let me recount the indentation in the actual test. The cat -A output showed:\n```\n            * MR !1:$                                          (12 spaces)\n              `develop` ...$                                   (14 spaces)\n$\n              * MR !2:$                                        (14 spaces)\n                `allow-ownership-link` ...$                    (16 spaces)\n$\n                * **MR !4 (THIS ONE)**:$                       (16 spaces)\n                  `build-chain` ...$                           (18 spaces)\n$\n                    * MR !3:$                                  (20 spaces)\n                      `call-ws` ...$                           (22 spaces)\n```\n\nWait, let me re-read the output. The output lines were:\n\n```\n            * MR !1:$\n              `develop` M-bM-^FM-^P `allow-ownership-link`$\n$\n              * MR !2:$\n                `allow-ownership-link` M-bM-^FM-^P `build-chain`$\n$\n                * **MR !4 (THIS ONE)**:$\n                  `build-chain` M-bM-^FM-^P `call-ws`$\n$\n                    * MR !3:$\n                      `call-ws` M-bM-^FM-^P `drop-constraint`$\n```\n\nSo:\n- MR !1: 12 spaces \u2192 indent 0\n- MR !2: 14 spaces \u2192 indent 2\n- MR !4 THIS ONE: 16 spaces \u2192 indent 4\n- MR !3: 20 spaces \u2192 indent 8\n\nYes! That matches the task description. MR !3 at indent 8 = THIS ONE indent 4 + 4.\n\nWhy +4 for downstream children of THIS ONE? The task says: \"Render each downstream child at `parent_level + 2` (note the extra level: the THIS ONE node's direct downstream children get indent = its own indent + 4 spaces).\"\n\nHmm. Let me think about the data structure. Upstream path is [pr, parent, ...] reversed. For MR !4, upstream path = [MR !4, MR !2, MR !1] reversed = [MR !1, MR !2, MR !4]. Levels: MR !1 level 0, MR !2 level 2, MR !4 level 4. Good.\n\nNow downstream tree of MR !4: MR !3 has base call-ws = MR !4.head. Its indent = 8 = 4 + 4. So the direct downstream children of the THIS ONE node get indent = own indent + 4 (one extra level beyond the normal +2). Interesting - this is because upstream indent by +2 per level but downstream by +4? Let's check the github retarget full example to see.\n\nLet me look at test_github_retarget_pr.py around line 430.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_cb22d16893684469b8d4875f00aca2ba",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && sed -n '390,470p' tests/test_github_retarget_pr.py | cat -A"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_cb22d16893684469b8d4875f00aca2ba",
+     "content": "[exit 0]\n              `master` M-bM-^FM-^P `feature`$\n$\n              * **PR #30 (THIS ONE)**:$\n                `feature` M-bM-^FM-^P `feature_3`$\n$\n            <!-- end git-machete generated -->$\n            # Summary''')[1:]$\n$\n        body = \\$\n            \"\"\"$\n            root$\n                branch-1$\n                    feature$\n                        feature_1$\n                        feature_2$\n                feature_3$\n            \"\"\"$\n        rewrite_branch_layout_file(body)$\n$\n        assert_success($\n            ['github', 'retarget-pr'],$\n            'Base branch of PR #30 has been switched to root\\n'$\n            'Description of PR #30 has been updated\\n'$\n        )$\n        pr30 = github_api_state.get_pull_by_number(30)$\n        assert pr30 is not None$\n        assert pr30['base']['ref'] == 'root'$\n        assert pr30['body'] == '# Summary'$\n$\n        self.repo_sandbox.check_out('feature')$\n        self.repo_sandbox.remove_remote('origin_2')$\n        self.repo_sandbox.set_git_config_key(\"machete.github.prDescriptionIntroStyle\", \"full\")$\n$\n        assert_success($\n            ['github', 'retarget-pr'],$\n            'Base branch of PR #15 has been switched to branch-1\\n'$\n            'Checking for open GitHub PRs (to determine PR tree)... OK\\n'$\n            'Description of PR #15 has been updated\\n'$\n        )$\n        pr15 = github_api_state.get_pull_by_number(15)$\n        assert pr15 is not None$\n        assert pr15['base']['ref'] == 'branch-1'$\n        assert pr15['body'] == textwrap.dedent('''$\n            <!-- start git-machete generated -->$\n$\n            ## Chain of upstream PRs & tree of downstream PRs as of 2023-12-31$\n$\n            * **PR #15 (THIS ONE)**:$\n              `branch-1` M-bM-^FM-^P `feature`$\n$\n                * PR #20:$\n                  `feature` M-bM-^FM-^P `feature_1`$\n$\n                * PR #25:$\n                  `feature` M-bM-^FM-^P `feature_2`$\n$\n                * PR #35:$\n                  `feature` M-bM-^FM-^P `feature_4`$\n$\n            <!-- end git-machete generated -->$\n            # Summary''')[1:]$\n$\n    @staticmethod$\n    def github_api_state_for_test_retarget_pr_root_branch() -> MockGitHubAPIState:$\n        return MockGitHubAPIState.with_prs($\n            mock_pr_json(head='master', base='root', number=15)$\n        )$\n$\n    def test_github_retarget_pr_root_branch(self, mocker: MockerFixture) -> None:$\n        self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)$\n        self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(self.github_api_state_for_test_retarget_pr_root_branch()))$\n$\n        self.repo_sandbox.new_branch(\"master\").commit()$\n        rewrite_branch_layout_file(\"master\")$\n$\n        assert_failure($\n            ['github', 'retarget-pr'],$\n            \"Branch master does not have a parent branch (it is a root) even though there is an open PR #15 to root.\\n\"$\n            \"Consider modifying the branch layout file (git machete edit) so that master is a child of root.\"$\n        )$\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "For github retarget full example:\n```\n* **PR #15 (THIS ONE)**:        (indent 0)\n  `branch-1` \u2190 `feature`        (indent 2)\n\n    * PR #20:                    (indent 4)\n      `feature` \u2190 `feature_1`    (indent 6)\n$\n    * PR #25:                    (indent 4)\n      ...\n$\n    * PR #35:                    (indent 4)\n```\n\nHere the THIS ONE is at level 0 (no upstream, since base branch-1 has no PR \u2192 no \"# Based on\" line). Downstream children at indent 4 = 0 + 4. So indeed downstream direct children of THIS ONE get +4 relative to THIS ONE's level.\n\nHmm, but wait - is it \"THIS ONE's children +4\" or is it a general +2 per downstream level but the THIS ONE node itself is at level... let me think. Actually maybe the rule is: the THIS ONE node is rendered at `level` where level is the upstream position, and downstream children get level = this_one_level + 4? That seems weird but let's just implement per spec.\n\nActually let me reconsider. In github retarget full: THIS ONE at indent 0, children at indent 4. That's +4.\nIn gitlab create-mr full: THIS ONE at indent 4, child MR !3 at indent 8. That's +4.\n\nSo downstream direct children = THIS ONE indent + 4. Deeper downstream levels +2 each. Task says: \"Render each downstream child at `parent_level + 2` (note the extra level: the THIS ONE node's direct downstream children get indent = its own indent + 4 spaces).\" Hmm contradictory: parent_level+2, but if THIS ONE level = its indent... Let me re-read:\n\n\"Render each downstream child at `parent_level + 2` (note the extra level: the THIS ONE node's direct downstream children get indent = its own indent + 4 spaces). Sort siblings by PR/MR number ascending. Recurse with +2 levels per downstream depth.\"\n\nI think the intended logic: the downstream tree is rendered at levels offset by an extra +2 relative to the upstream THIS ONE node. So define a function render_downstream(pr, level) where the initial call for THIS ONE uses level = this_one_level + 2, and children rendered at level + 2. Wait no. Let me think: if render_downstream(node, level) renders node at `level`, and children at `level+2`. Then for THIS ONE, we'd render its children at this_one_level + 2 if we called render_downstream on children with level = this_one_level+2... \n\nHmm, let's define: `_render_downstream(parent, parent_level)` renders children of parent at parent_level, each child at parent_level, and recurses child's children at parent_level + 2. Then for THIS ONE with indent `L`, call _render_downstream(this_one, L+4)? That gives children at L+4, grandchildren at L+6. For github retarget: L=0 \u2192 children at 4, good. For gitlab: L=4 \u2192 children at 8, good.\n\nBut why +4 rather than +2? Maybe because upstream uses +2 per level and the \"tree\" portion starts at a deeper indent to visually distinguish? Whatever, follow the spec.\n\nActually wait. Let me reconsider: maybe the code treats THIS ONE's level as its indent, then the downstream subtree root is conceptually at level+2 (one extra), and its children at level+4. I.e. _render_downstream(pr, level) where level is the level of the \"node\" being considered; children get level+2; if it's the top-level call (THIS ONE), pass this_one_level + 2 so children get this_one_level + 4. Hmm, that's just a different framing. Let's just implement directly:\n\n- Render upstream nodes at levels 0,2,4,...; the last upstream node is THIS ONE at level = 2*(len(path)-1).\n- Then for downstream: children of THIS ONE at level = this_one_level + 4; each deeper = +2.\n\nNow, the \"exclude the current PR itself, and exclude anything already on the upstream path\". Actually \"children of a node are all open PRs whose base equals that node's head (exclude the current PR itself, and exclude anything already on the upstream path, to avoid duplicates/cycles)\".\n\nHmm. Let's think about general downstream rendering. We have the upstream path (list of PRs, root first). The last one is the current PR (THIS ONE). We render downstream tree rooted at THIS ONE. Children of a node N = open PRs whose base == N.head, excluding:\n- the current PR itself (pr)\n- anything already on the upstream path (by number? by head?).\n\nActually the exclusion is meant to avoid re-rendering nodes already in the upstream chain and avoid cycles. Let me think about how they'd implement.\n\nLet me now design a helper:\n\n```python\ndef __generate_pr_description_tree(...):\n```\n\nActually let me look at the git history / upstream git-machete to see the real implementation. This appears to be based on a real git-machete feature. Let me search git log for the actual commit, or check if there's a reference online. Let me first search the repo for any hints (docs, RELEASE_NOTES).",
+     "type": "thinking"
+    },
+    {
+     "id": "call_0d4a034aa9f64141a9c4fa6d7ca5d079",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -rn \"DescriptionIntroStyle\\|description_intro\\|Chain of upstream\\|tree of downstream\" --include=*.py --include=*.md --include=*.rst . | grep -v \"/tests/\" | head -40"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_15f63a02788f4f8d944bca80bea1862b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && sed -n '120,145p' git_machete/gitlab.py && echo \"==== github ====\" && sed -n '165,195p' git_machete/github.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_0d4a034aa9f64141a9c4fa6d7ca5d079",
+     "content": "[exit 0]\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_15f63a02788f4f8d944bca80bea1862b",
+     "content": "[exit 0]\n            pr_description_path=['.gitlab', 'merge_request_templates', 'Default.md'],\n            pr_full_name='merge request',\n            pr_ordinal_char='!',\n            pr_short_name='MR',\n            repository_name='project',\n            token_providers_message=(\n                f'\\n\\t1. `{GITLAB_TOKEN_ENV_VAR}` environment variable\\n'\n                '\\t2. Content of the `~/.gitlab-token` file\\n'\n                '\\t3. Current auth token from the `glab` GitLab CLI\\n'\n            ),\n            git_config_keys=CodeHostingGitConfigKeys(\n                domain='machete.gitlab.domain',\n                organization='machete.gitlab.namespace',\n                repository='machete.gitlab.project',\n                remote='machete.gitlab.remote',\n                annotate_with_urls='machete.gitlab.annotateWithUrls',\n                force_description_from_commit_message='machete.gitlab.forceDescriptionFromCommitMessage',\n            )\n        )\n\n    def __get_merge_request_from_json(self, mr_json: Dict[str, Any]) -> PullRequest:\n        return PullRequest(\n            number=int(mr_json['iid']),\n            display_prefix='MR !',\n            user=mr_json['author']['username'],\n            base=mr_json['target_branch'],\n==== github ====\n            pr_ordinal_char='#',\n            pr_full_name='pull request',\n            pr_short_name='PR',\n            repository_name='repository',\n            token_providers_message=(\n                f'\\n\\t1. `{GITHUB_TOKEN_ENV_VAR}` environment variable\\n'\n                '\\t2. Content of the `~/.github-token` file\\n'\n                '\\t3. Current auth token from the `gh` GitHub CLI\\n'\n                '\\t4. Current auth token from the `hub` GitHub CLI\\n'\n            ),\n            git_config_keys=CodeHostingGitConfigKeys(\n                domain='machete.github.domain',\n                organization='machete.github.organization',\n                repository='machete.github.repository',\n                remote='machete.github.remote',\n                annotate_with_urls='machete.github.annotateWithUrls',\n                force_description_from_commit_message='machete.github.forceDescriptionFromCommitMessage',\n            )\n        )\n\n    def __init__(self, spec: CodeHostingSpec, domain: str, organization: str, repository: str) -> None:\n        super().__init__(spec, domain, organization, repository)\n        self.__token: Optional[GitHubToken] = GitHubToken.for_domain(domain)\n\n    def __get_pull_request_from_json(self, pr_json: Dict[str, Any]) -> \"PullRequest\":\n        return PullRequest(\n            number=int(pr_json['number']),\n            display_prefix='PR #',\n            user=pr_json['user']['login'],\n            base=pr_json['base']['ref'],\n            head=pr_json['head']['ref'],\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me look at the real git-machete implementation on GitHub to model the exact output. But no internet. Let me reason from tests.\n\nLet me look at the complete test files to understand how the tree is built data-wise. Let me look at gitlab_api_state_for_test_create_mr_for_chain_in_description and github tests.\n\nFor gitlab create-mr full test:\n- MR !1: head allow-ownership-link, base develop\n- MR !2: head build-chain, base allow-ownership-link\n- MR !3: head drop-constraint, base call-ws\n- MR !4: head call-ws, base build-chain\n\nWait, MR !4 created from call-ws to build-chain. Then downstream of MR !4 (head call-ws) is MR !3 (base call-ws). Good.\n\nWait but the output shows MR !3 at indent 8. Yes.\n\nLet me check the api states. Let me look at the function definitions in tests.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_d295f1b2200d47a2965fa86e2e660814",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"gitlab_api_state_for_test_create_mr_for_chain_in_description\" -A 25 tests/test_gitlab_create_mr.py | head -40"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_4e0be4d172984beb86007bdc7f6366e6",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"github_api_state_for_test_create_pr\\b\\|github_api_state_for_test_create_pr_for_chain_in_description\" -A 30 tests/test_github_create_pr.py | head -80"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_d295f1b2200d47a2965fa86e2e660814",
+     "content": "[exit 0]\n314:    def gitlab_api_state_for_test_create_mr_for_chain_in_description() -> MockGitLabAPIState:\n315-        return MockGitLabAPIState.with_mrs(\n316-            mock_mr_json(head='allow-ownership-link', base='develop', number=1),\n317-            mock_mr_json(head='build-chain', base='allow-ownership-link', number=2)\n318-        )\n319-\n320-    def test_gitlab_create_mr_for_chain_in_description(self, mocker: MockerFixture) -> None:\n321-        self.patch_symbol(mocker, 'git_machete.gitlab.GitLabToken.for_domain', mock_gitlab_token_for_domain_fake)\n322-        self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)\n323:        gitlab_api_state = self.gitlab_api_state_for_test_create_mr_for_chain_in_description()\n324-        self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(gitlab_api_state))\n325-        self.patch_symbol(mocker, 'git_machete.utils.get_current_date', lambda: '2023-12-31')\n326-\n327-        (\n328-            self.repo_sandbox\n329-            .new_branch(\"develop\")\n330-            .commit(\"first commit\")\n331-            .new_branch(\"allow-ownership-link\")\n332-            .commit(\"Enable ownership links\")\n333-            .push()\n334-            .new_branch(\"build-chain\")\n335-            .commit(\"Build arbitrarily long chains of MRs\")\n336-            .push()\n337-            .new_branch(\"call-ws\")\n338-            .commit(\"Call web service\")\n339-            .push()\n340-            .new_branch(\"drop-constraint\")\n341-            .commit(\"Drop unneeded SQL constraints\")\n342-            .push()\n343-        )\n344-        body: str = \\\n345-            \"\"\"\n346-            develop\n347-                allow-ownership-link  MR !1\n348-                    build-chain  MR !2\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_4e0be4d172984beb86007bdc7f6366e6",
+     "content": "[exit 0]\n21:    def github_api_state_for_test_create_pr() -> MockGitHubAPIState:\n22-        return MockGitHubAPIState.with_prs(\n23-            mock_pr_json(head='ignore-trailing', base='hotfix/add-trigger', number=3)\n24-        )\n25-\n26-    def test_github_create_pr(self, mocker: MockerFixture) -> None:\n27-        self.patch_symbol(mocker, 'builtins.input', mock_input_returning_y)\n28-        self.patch_symbol(mocker, 'git_machete.github.GitHubToken.for_domain', mock_github_token_for_domain_fake)\n29-        self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)\n30-        self.patch_symbol(mocker, 'git_machete.utils.get_current_date', lambda: '2023-12-31')\n31:        github_api_state = self.github_api_state_for_test_create_pr()\n32-        self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(github_api_state))\n33-\n34-        (\n35-            self.repo_sandbox.new_branch(\"root\")\n36-                .commit(\"initial commit\")\n37-                .new_branch(\"develop\")\n38-                .commit(\"first commit\")\n39-                .new_branch(\"allow-ownership-link\")\n40-                .commit(\"Enable ownership links\")\n41-                .push()\n42-                .new_branch(\"build-chain\")\n43-                .commit(\"Build arbitrarily long chains of PRs\")\n44-                .check_out(\"allow-ownership-link\")\n45-                .commit(\"fixes\")\n46-                .check_out(\"develop\")\n47-                .commit(\"Other develop commit\")\n48-                .push()\n49-                .new_branch(\"call-ws\")\n50-                .commit(\"Call web service\")\n51-                .commit(\"1st round of fixes\")\n52-                .push()\n53-                .new_branch(\"drop-constraint\")\n54-                .commit(\"Drop unneeded SQL constraints\")\n55-                .check_out(\"call-ws\")\n56-                .commit(\"2nd round of fixes\")\n57-                .check_out(\"root\")\n58-                .new_branch(\"master\")\n59-                .commit(\"Master commit\")\n60-                .push()\n61-                .new_branch(\"hotfix/add-trigger\")\n--\n319:    def github_api_state_for_test_create_pr_for_chain_in_description() -> MockGitHubAPIState:\n320-        return MockGitHubAPIState.with_prs(\n321-            mock_pr_json(head='allow-ownership-link', base='develop', number=1),\n322-            mock_pr_json(head='build-chain', base='allow-ownership-link', number=2)\n323-        )\n324-\n325-    def test_github_create_pr_for_chain_in_description(self, mocker: MockerFixture) -> None:\n326-        self.patch_symbol(mocker, 'git_machete.github.GitHubToken.for_domain', mock_github_token_for_domain_fake)\n327-        self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)\n328:        github_api_state = self.github_api_state_for_test_create_pr_for_chain_in_description()\n329-        self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(github_api_state))\n330-        self.patch_symbol(mocker, 'git_machete.utils.get_current_date', lambda: '2023-12-31')\n331-\n332-        (\n333-            self.repo_sandbox\n334-            .new_branch(\"develop\")\n335-            .commit(\"first commit\")\n336-            .new_branch(\"allow-ownership-link\")\n337-            .commit(\"Enable ownership links\")\n338-            .push()\n339-            .new_branch(\"build-chain\")\n340-            .commit(\"Build arbitrarily long chains of PRs\")\n341-            .push()\n342-            .new_branch(\"call-ws\")\n343-            .commit(\"Call web service\")\n344-            .push()\n345-            .new_branch(\"drop-constraint\")\n346-            .commit(\"Drop unneeded SQL constraints\")\n347-            .push()\n348-        )\n349-        body: str = \\\n350-            \"\"\"\n351-            develop\n352-                allow-ownership-link  PR #1\n353-                    build-chain  PR #2\n354-                        call-ws\n355-                            drop-constraint\n356-            \"\"\"\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Interesting. In test_gitlab_create_mr_for_chain_in_description, the API state only has MR !1 and MR !2 before creating MR !4. Then it creates MR !3 (drop-constraint\u2192call-ws) and MR !4 (call-ws\u2192build-chain). Wait, the create-mr for drop-constraint happens first (MR !3), then `pr['description'] == ''  # no chain at this moment`. Then style set to full, check out call-ws, create-mr \u2192 MR !4.\n\nAt that point, what are the open MRs? MR !1, MR !2 (from initial state), MR !3 (created earlier). And MR !4 being created. So all_open_prs = [!1, !2, !3, !4] presumably.\n\nFor MR !4: base = build-chain, head = call-ws. prs_for_base_branch = open MRs whose head == build-chain = [MR !2]. So \"# Based on MR !2\" and upstream path = [MR !4, MR !2, MR !1] reversed = [!1, !2, !4]. Then downstream tree from MR !4 (head call-ws): MR !3 (base call-ws). So output matches.\n\nWait, why is `pr['description'] == ''` for MR !3? Because MR !3's base is call-ws, and no open MR has head call-ws at that moment (MR !4 doesn't exist yet). Also style at that time is default (unset \u2192 up-only). So no base PR \u2192 return ''. Good.\n\nActually wait, style unset \u2192 up-only. For MR !3, base call-ws has no open MR \u2192 return ''. Correct.\n\nNow for github create_pr_for_chain_in_description, the api state has PR #1 (allow-ownership-link\u2190develop) and PR #2 (build-chain\u2190allow-ownership-link). Then:\n- launch \"github create-pr\" (from drop-constraint? let me check). Line 359-363. Let me read lines 355-365.\n\nActually from output earlier: `launch_command(\"github\", \"create-pr\")` then `pr = github_api_state.get_pull_by_number(3)` with body \"# Based on PR #2\" and path PR #1, PR #2, PR #3 THIS ONE. So PR #3 = drop-constraint \u2190 call-ws. Wait but it says \"# Based on PR #2\"? Hmm. Let me re-read.\n\nActually wait: line 364-379:\n```\nassert pr['body'] == textwrap.dedent('''\n    <!-- start git-machete generated -->\n\n    # Based on PR #2\n\n    ## Chain of upstream PRs as of 2023-12-31\n\n    * PR #1:\n      `develop` \u2190 `allow-ownership-link`\n\n      * PR #2:\n        `allow-ownership-link` \u2190 `build-chain`\n\n        * **PR #3 (THIS ONE)**:\n          `build-chain` \u2190 `call-ws`\n\n    <!-- end git-machete generated -->\n''')[1:]\n```\n\nSo PR #3 = call-ws \u2190 build-chain. Hmm, \"Based on PR #2\" (head build-chain). So PR #3's base is build-chain. Then later PR #4 = drop-constraint \u2190 call-ws, based on PR #3.\n\nWait, but the test says after creating PR #3, they write PR template, check out drop-constraint, create PR #4. And earlier line 359 created PR #3 from call-ws. Let me read lines 355-365 to confirm order.\n\nActually, from the git repo setup: branches develop \u2192 allow-ownership-link \u2192 build-chain \u2192 call-ws \u2192 drop-constraint. PRs #1 (allow-ownership-link), #2 (build-chain). The first create-pr is from... let me read.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_c8e9520258144fbca76f8609919f624b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 412,
+      "path": "tests/test_github_create_pr.py",
+      "start_line": 349
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_c8e9520258144fbca76f8609919f624b",
+     "content": "  349          body: str = \\\n  350              \"\"\"\n  351              develop\n  352                  allow-ownership-link  PR #1\n  353                      build-chain  PR #2\n  354                          call-ws\n  355                              drop-constraint\n  356              \"\"\"\n  357          rewrite_branch_layout_file(body)\n  358  \n  359          self.repo_sandbox.check_out(\"call-ws\")\n  360          launch_command(\"github\", \"create-pr\")\n  361          pr = github_api_state.get_pull_by_number(3)\n  362          assert pr is not None\n  363          assert pr['body'] == textwrap.dedent('''\n  364              <!-- start git-machete generated -->\n  365  \n  366              # Based on PR #2\n  367  \n  368              ## Chain of upstream PRs as of 2023-12-31\n  369  \n  370              * PR #1:\n  371                `develop` \u2190 `allow-ownership-link`\n  372  \n  373                * PR #2:\n  374                  `allow-ownership-link` \u2190 `build-chain`\n  375  \n  376                  * **PR #3 (THIS ONE)**:\n  377                    `build-chain` \u2190 `call-ws`\n  378  \n  379              <!-- end git-machete generated -->\n  380          ''')[1:]\n  381  \n  382          self.repo_sandbox.write_to_file(\".github/pull_request_template.md\", \"# PR title\\n## Summary\\n## Test plan\\n\")\n  383          self.repo_sandbox.check_out(\"drop-constraint\")\n  384          launch_command(\"github\", \"create-pr\", \"--yes\")\n  385          pr = github_api_state.get_pull_by_number(4)\n  386          assert pr is not None\n  387          assert pr['body'] == textwrap.dedent('''\n  388              <!-- start git-machete generated -->\n  389  \n  390              # Based on PR #3\n  391  \n  392              ## Chain of upstream PRs as of 2023-12-31\n  393  \n  394              * PR #1:\n  395                `develop` \u2190 `allow-ownership-link`\n  396  \n  397                * PR #2:\n  398                  `allow-ownership-link` \u2190 `build-chain`\n  399  \n  400                  * PR #3:\n  401                    `build-chain` \u2190 `call-ws`\n  402  \n  403                    * **PR #4 (THIS ONE)**:\n  404                      `call-ws` \u2190 `drop-constraint`\n  405  \n  406              <!-- end git-machete generated -->\n  407  \n  408              # PR title\n  409              ## Summary\n  410              ## Test plan\n  411          ''')[1:]\n  412  ",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now I understand the format. Let me look at the current failing tests first, then implement.\n\nLet me run the 4 target tests to see the current failures.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_b13c039e084a46af8bf13dea8b4848ab",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && PYTHONPATH=src:. python -m pytest tests/test_github_create_pr.py::TestGitHubCreatePR::test_github_create_pr tests/test_github_create_pr.py::TestGitHubCreatePR::test_github_create_pr_for_chain_in_description tests/test_gitlab_create_mr.py::TestGitLabCreateMR::test_gitlab_create_mr tests/test_gitlab_create_mr.py::TestGitLabCreateMR::test_gitlab_create_mr_for_chain_in_description -q 2>&1 | tail -40"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_b13c039e084a46af8bf13dea8b4848ab",
+     "content": "[exit 0]\n[allow-ownership-link 85874ba] Enable ownership links\n 1 file changed, 0 insertions(+), 0 deletions(-)\n create mode 100644 1.txt\nbranch 'allow-ownership-link' set up to track 'origin/allow-ownership-link'.\n[build-chain 9fdd7d4] Build arbitrarily long chains of MRs\n 1 file changed, 0 insertions(+), 0 deletions(-)\n create mode 100644 2.txt\nbranch 'build-chain' set up to track 'origin/build-chain'.\n[call-ws 94b8d5b] Call web service\n 1 file changed, 0 insertions(+), 0 deletions(-)\n create mode 100644 3.txt\nbranch 'call-ws' set up to track 'origin/call-ws'.\n[drop-constraint 4b07c8e] Drop unneeded SQL constraints\n 1 file changed, 0 insertions(+), 0 deletions(-)\n create mode 100644 4.txt\nbranch 'drop-constraint' set up to track 'origin/drop-constraint'.\nYour branch is up to date with 'origin/drop-constraint'.\nYour branch is up to date with 'origin/call-ws'.\n----------------------------- Captured stderr call -----------------------------\nSwitched to a new branch 'develop'\nSwitched to a new branch 'allow-ownership-link'\nTo /tmp/tmpzjodjsb7/remote\n * [new branch]      allow-ownership-link -> allow-ownership-link\nSwitched to a new branch 'build-chain'\nTo /tmp/tmpzjodjsb7/remote\n * [new branch]      build-chain -> build-chain\nSwitched to a new branch 'call-ws'\nTo /tmp/tmpzjodjsb7/remote\n * [new branch]      call-ws -> call-ws\nSwitched to a new branch 'drop-constraint'\nTo /tmp/tmpzjodjsb7/remote\n * [new branch]      drop-constraint -> drop-constraint\nAlready on 'drop-constraint'\nSwitched to branch 'call-ws'\n=========================== short test summary info ============================\nFAILED tests/test_github_create_pr.py::TestGitHubCreatePR::test_github_create_pr\nFAILED tests/test_github_create_pr.py::TestGitHubCreatePR::test_github_create_pr_for_chain_in_description\nFAILED tests/test_gitlab_create_mr.py::TestGitLabCreateMR::test_gitlab_create_mr\nFAILED tests/test_gitlab_create_mr.py::TestGitLabCreateMR::test_gitlab_create_mr_for_chain_in_description\n4 failed in 4.16s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me look at the full function and surrounding lines precisely, plus imports at the top of client.py for things like `utils.find_or_none`. Let me view lines 2525-2570.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_1aad64097da9422e920f0ed4d3dd5211",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 2560,
+      "path": "git_machete/client.py",
+      "start_line": 2525
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_1aad64097da9422e920f0ed4d3dd5211",
+     "content": " 2525      END_GIT_MACHETE_GENERATED_COMMENT = '<!-- end git-machete generated -->'\n 2526  \n 2527      def __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n 2528  \n 2529          prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n 2530          if len(prs_for_base_branch) < 1:\n 2531              return ''\n 2532          # For determining the PR chain, we need to fetch all PRs from the repo.\n 2533          # We could just fetch them straight away... but this list can be quite long for commercial monorepos,\n 2534          # esp. given that GitHub and GitLab limit the single page to 100 PRs (so multiple HTTP requests would be needed).\n 2535          # As a slight optimization, let's fetch the full PR list only if the current PR has a base PR at all.\n 2536          config = code_hosting_client._spec\n 2537          display_name = config.display_name\n 2538          pr_short_name = config.pr_short_name\n 2539          print(f'Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} chain)... ', end='', flush=True)\n 2540          all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n 2541          print(fmt('<green><b>OK</b></green>'))\n 2542          pr_path = self.__get_path_from_pr_chain(config, pr, all_open_prs)\n 2543  \n 2544          prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n 2545          prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n 2546          current_date = utils.get_current_date()\n 2547          prepend += f'## Full chain of {pr_short_name}s as of {current_date}\\n\\n'\n 2548          for ancestor_pr in pr_path:\n 2549              # This is Markdown content sent to the code-hosting server, so always use the Unicode arrow,\n 2550              # regardless of whether the local terminal is in ASCII-only mode.\n 2551              prepend += f'* {ancestor_pr.display_text(fmt=False)}:\\n  `{ancestor_pr.head}` \u2794 `{ancestor_pr.base}`\\n'\n 2552          prepend += '\\n'\n 2553          prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n 2554          return prepend\n 2555  \n 2556      def create_pull_request(\n 2557              self,\n 2558              spec: CodeHostingSpec,\n 2559              *,\n 2560              head: LocalBranchShortName,",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me understand the exact expected output format.\n\nFor up-only github test (test_github_create_pr, PR #5 = chore/fields \u2190 ignore-trailing):\n```\n<!-- start git-machete generated -->\n\n# Based on PR #3\n\n## Chain of upstream PRs as of 2023-12-31\n\n* PR #3:\n  `hotfix/add-trigger` \u2190 `ignore-trailing`\n\n  * **PR #5 (THIS ONE)**:\n    `ignore-trailing` \u2190 `chore/fields`\n\n<!-- end git-machete generated -->\n\n```\nNote the trailing blank line after END comment (because dedent string ends with `\\n\\n` then [1:] removes initial newline). Let me verify: the raw string is:\n```\n\\n<!-- start...-->\\n\\n# Based on...\\n\\n## ...\\n\\n* PR #3:\\n  `...`\\n\\n  * **PR #5...`\\n    `...`\\n\\n<!-- end...-->\\n\\n\n```\nWait actually the test string ends at line 175 `        ''')[1:]`. The line before is blank (line 174 empty?), let me check. From cat -A earlier:\n```\n            <!-- end git-machete generated -->$\n$\n```\nSo after END comment there's an empty line, then `''')[1:]`. So the raw content is `...END comment\\n\\n` and [1:] strips the leading `\\n`, giving `<!-- start...\\n\\n...END comment\\n\\n`. Then this body is prepended to the description. In test_github_create_pr, the PR body expected ends with END comment then blank line then \"# PR title\". So description = generated + description. Good, current code already produces `...END\\n` plus the description? Let me check how the prepend is used.\n\nLet me find the usage.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_83ca0387bdf74b7a8fcf88109741ab66",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"__generate_text_to_prepend_to_pr_description\\|Updating description\\|prepend\" git_machete/client.py | head -30"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_83ca0387bdf74b7a8fcf88109741ab66",
+     "content": "[exit 0]\n2366:        text_to_prepend = self.__generate_text_to_prepend_to_pr_description(code_hosting_client, pr)\n2367:        lines_to_prepend = text_to_prepend.splitlines() if text_to_prepend else []\n2371:            lines = lines[:start_index] + lines_to_prepend + lines[end_index + 1:]\n2376:            lines = lines_to_prepend + lines\n2527:    def __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n2544:        prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n2545:        prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n2547:        prepend += f'## Full chain of {pr_short_name}s as of {current_date}\\n\\n'\n2551:            prepend += f'* {ancestor_pr.display_text(fmt=False)}:\\n  `{ancestor_pr.head}` \u2794 `{ancestor_pr.base}`\\n'\n2552:        prepend += '\\n'\n2553:        prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n2554:        return prepend\n2648:            text_to_prepend = self.__generate_text_to_prepend_to_pr_description(code_hosting_client, pr)\n2649:            if text_to_prepend:\n2651:                    text_to_prepend += '\\n'\n2652:                description = text_to_prepend + description\n2653:                print(f'Updating description of {pr.display_text()} to include '\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call_8320de554307428c88b498b31960c822",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 2400,
+      "path": "git_machete/client.py",
+      "start_line": 2355
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_fbb79d28e8ff4acc81ac5f68fcdad277",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 2660,
+      "path": "git_machete/client.py",
+      "start_line": 2640
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_8320de554307428c88b498b31960c822",
+     "content": " 2355              else:  # case handled elsewhere\n 2356                  raise UnexpectedMacheteException(f\"Could not retarget {spec.pr_full_name}: invalid sync-to-remote status `{s}`.\")\n 2357  \n 2358              self.retarget_pr(spec, head, ignore_if_missing=False)\n 2359  \n 2360      def __get_updated_pull_request_description(self, code_hosting_client: CodeHostingClient,\n 2361                                                 pr: PullRequest, old_description: Optional[str]) -> str:\n 2362          def skip_leading_empty(strs: List[str]) -> List[str]:\n 2363              return list(itertools.dropwhile(lambda line: line.strip() == '', strs))\n 2364  \n 2365          lines = skip_leading_empty(old_description.splitlines()) if old_description else []\n 2366          text_to_prepend = self.__generate_text_to_prepend_to_pr_description(code_hosting_client, pr)\n 2367          lines_to_prepend = text_to_prepend.splitlines() if text_to_prepend else []\n 2368          if self.START_GIT_MACHETE_GENERATED_COMMENT in lines and self.END_GIT_MACHETE_GENERATED_COMMENT in lines:\n 2369              start_index = lines.index(self.START_GIT_MACHETE_GENERATED_COMMENT)\n 2370              end_index = lines.index(self.END_GIT_MACHETE_GENERATED_COMMENT)\n 2371              lines = lines[:start_index] + lines_to_prepend + lines[end_index + 1:]\n 2372          else:\n 2373              # For compatibility with pre-v3.23.0 format; only affects GitHub\n 2374              if lines and '# Based on PR #' in lines[0]:\n 2375                  lines = skip_leading_empty(lines[1:])\n 2376              lines = lines_to_prepend + lines\n 2377          return '\\n'.join(lines)\n 2378  \n 2379      def retarget_pr(self, spec: CodeHostingSpec, head: LocalBranchShortName, ignore_if_missing: bool) -> None:\n 2380          domain = self.__derive_code_hosting_domain(spec)\n 2381          org_repo_remote = self.__derive_org_repo_and_remote(spec, domain=domain, branch_used_for_tracking_data=head)\n 2382          code_hosting_client = spec.create_client(\n 2383              domain=domain, organization=org_repo_remote.organization, repository=org_repo_remote.repository)\n 2384  \n 2385          debug(f'organization is {org_repo_remote.organization}, repository is {org_repo_remote.repository}')\n 2386  \n 2387          prs: List[PullRequest] = code_hosting_client.get_open_pull_requests_by_head(head)\n 2388          repo_ref = self.__format_repo_ref(org_repo_remote)\n 2389          if not prs:\n 2390              if ignore_if_missing:\n 2391                  warn(f\"no {spec.pr_short_name}s {repo_ref} have {head} as its {spec.head_branch_name} branch\")\n 2392                  return\n 2393              else:\n 2394                  raise MacheteException(f\"No {spec.pr_short_name}s {repo_ref} have {head} as its {spec.head_branch_name} branch\")\n 2395          if len(prs) > 1:\n 2396              raise MacheteException(f\"Multiple {spec.pr_short_name}s {repo_ref} have {head} as its {spec.head_branch_name} branch: \" +\n 2397                                     \", \".join(_pr.short_display_text() for _pr in prs))\n 2398          pr = prs[0]\n 2399          debug(f'found {pr}')\n 2400  ",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_fbb79d28e8ff4acc81ac5f68fcdad277",
+     "content": " 2640                                                                    description=description, draft=opt_draft)\n 2641          print(fmt(f'{ok_str}, see `{pr.html_url}`'))\n 2642  \n 2643          # If base branch has NOT originally been found on the remote,\n 2644          # we can be sure that a longer chain of PRs above the newly-created PR does NOT exist\n 2645          if base_branch_found_on_remote:\n 2646              # As the description may include the reference to this PR itself (in case of a chain of >=2 PRs),\n 2647              # let's update the PR description after it's already created (so that we know the current PR's number).\n 2648              text_to_prepend = self.__generate_text_to_prepend_to_pr_description(code_hosting_client, pr)\n 2649              if text_to_prepend:\n 2650                  if description:\n 2651                      text_to_prepend += '\\n'\n 2652                  description = text_to_prepend + description\n 2653                  print(f'Updating description of {pr.display_text()} to include '\n 2654                        f'the chain of {spec.pr_short_name}s... ', end='', flush=True)\n 2655                  code_hosting_client.set_description_of_pull_request(pr.number, description)\n 2656                  print(fmt(ok_str))\n 2657  \n 2658          milestone_path: str = self.__git.get_main_git_subpath('info', 'milestone')\n 2659          if os.path.isfile(milestone_path):\n 2660              milestone = utils.slurp_file(milestone_path).strip()",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now the function is called in two places: __get_updated_pull_request_description (retarget) and create_pull_request. Both call `__generate_text_to_prepend_to_pr_description(code_hosting_client, pr)`.\n\nNow I need to handle the \"Checking for open...\" message. The current implementation prints it inside the function. But in the retarget test full style, the message is printed. In style none, no message. Good.\n\nNote that in the create-pr test, `print(f'Checking for open ...')` happens after \"Creating a draft PR...\". In the current code, __generate... is called after create, so the message appears after. Good.\n\nNow note: for create_pull_request there's this guard `if base_branch_found_on_remote:`. Hmm, for the tests base branch is on remote so it's fine.\n\nNow let me design the implementation.\n\n```python\ndef __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n    spec = code_hosting_client._spec\n    style = self.__git.get_config_attr_or_none(key=spec.git_config_keys.pr_description_intro_style) or 'up-only'\n\n    if style == 'none':\n        return ''\n\n    prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n    if style != 'full' and len(prs_for_base_branch) < 1:\n        return ''\n    # ... fetch all open PRs\n    ...\n```\n\nWait, but careful: for style='full' and no base PR, we still need to render the tree (THIS ONE + downstream). But we need pr_path for upstream. If no base PR, pr_path = [pr] (since find_or_none of base fails). And no \"# Based on\" line.\n\nLet's define:\n```python\n    spec = code_hosting_client._spec\n    style = self.__git.get_config_attr_or_none(key=spec.git_config_keys.pr_description_intro_style) or 'up-only'\n    if style == 'none':\n        return ''\n    prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n    if style != 'full' and len(prs_for_base_branch) < 1:\n        return ''\n    display_name = spec.display_name\n    pr_short_name = spec.pr_short_name\n    suffix = 'tree' if style == 'full' else 'chain'\n    print(f'Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} {suffix})... ', end='', flush=True)\n    all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n    print(fmt('<green><b>OK</b></green>'))\n\n    pr_path = self.__get_path_from_pr_chain(spec, pr, all_open_prs)\n    # Root-first ordering.\n    pr_path = pr_path[::-1]\n\n    prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n    if prs_for_base_branch:\n        prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n    current_date = utils.get_current_date()\n    if style == 'full':\n        heading = f'Chain of upstream {pr_short_name}s & tree of downstream {pr_short_name}s'\n    else:\n        heading = f'Chain of upstream {pr_short_name}s'\n    prepend += f'## {heading} as of {current_date}\\n\\n'\n\n    for level, ancestor_pr in enumerate(pr_path):\n        prepend += self.__render_pr_description_tree_node(ancestor_pr, indent='  ' * (2 * level), is_current=(ancestor_pr.number == pr.number))\n    if style == 'full':\n        # downstream tree\n        ...\n    prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n    return prepend\n```\n\nHmm, let me reconsider the node rendering. The spec says each node is:\n`{indent}* {label}:\\n{indent}  ` + backtick + `{base}` + backtick + ` \u2190 ` + backtick + `{head}` + backtick + `\\n\\n`\n\nSo for indent='' :\n```\n* PR #3:\n  `base` \u2190 `head`\n\n```\nFor indent='  ':\n```\n  * PR #5 (THIS ONE):\n    `base` \u2190 `head`\n\n```\n\nWait, the example shows `* PR #3:` then next line `  \\`hotfix/add-trigger\\` \u2190 \\`ignore-trailing\\``. Since pr #3 is hotfix/add-trigger \u2190 ignore-trailing (head=ignore-trailing, base=hotfix/add-trigger). So continuation is indent + 2 spaces. Yes.\n\nSo node render:\n```python\ndef __render_node(self, pr, indent, is_current):\n    label = pr.display_text(fmt=False)\n    if is_current:\n        label = f'**{label} (THIS ONE)**'\n    return f'{indent}* {label}:\\n{indent}  `{pr.base}` \u2190 `{pr.head}`\\n\\n'\n```\n\nNow for upstream nodes, indent = '  ' * (2*level) where level is index in reversed path? Wait: spec says \"each successive upstream node is indented +2 spaces (indent = '  ' * level, level starting at 0)\". Hmm, '  ' * level where level increments by 1 each node. So node 0 indent '', node 1 indent '  ', node 2 indent '    '. That's +2 spaces per node = '  '*level. So level = index. Good. My `'  ' * (2*level)` would be wrong; it should be `'  ' * level`. Let me re-read: \"indent = '  ' * level, level starting at 0\". So indent is 2 spaces times level, level 0,1,2,3. For path [!1,!2,!4], indents: level 0 \u2192 '', level 1 \u2192 '  ', level 2 \u2192 '    '. Test: MR !1 at 0, MR !2 at 2 spaces, MR !4 at 4 spaces. Yes.\n\nSo upstream indent = '  ' * level.\n\nNow downstream. THIS ONE is at level L = len(path)-1. Downstream direct children indent = '  ' * (L+2) = THIS ONE indent + 4 spaces. Then deeper +2 \u2192 '  ' * (L+2+depth).\n\nHmm. So maybe conceptual: render downstream with \"level\" starting at L+2 and adding 1 per depth. Let me define:\n\n```python\ndef render_downstream_children(parent_pr, level):\n    children = [p for p in all_open_prs if p.base == parent_pr.head]\n    # exclude current pr and upstream path\n    ...\n    for child in sorted(children, key=lambda x: x.number):\n        prepend += render_node(child, indent='  '*level, is_current=False)\n        render_downstream_children(child, level+1)\n```\n\nAnd call `render_downstream_children(pr, L+2)`.\n\nWait: for github retarget full, L=0, children at level 2 \u2192 indent 4 spaces. Good. For gitlab full, L=2 (path [!1,!2,!4] \u2192 L=2), children at level 4 \u2192 indent 8 spaces. Good!\n\nSo call with `L+2` where children rendered at level = L+2. Let me double check: \"Render each downstream child at `parent_level + 2`\". Hmm if parent_level for THIS ONE = L, then children at L+2 (in \"level\" units where each level = 2 spaces). But then indent = '  ' * (L+2) = L*2+4 spaces. Yes. Actually \"parent_level + 2\" where level counts 2-space units. So child level = parent level + 2, using level units of 2 spaces. And we render `'  ' * level`. Wait: '  ' * (L+2) = 2*(L+2) spaces = 2L+4. For L=0 \u2192 4 spaces. Yes.\n\nHold on, but then for recursive downstream, \"Recurse with +2 levels per downstream depth\": child level = parent_level + 2. So a grandchild would be L+4 \u2192 indent '  '*(L+4). Hmm. So each downstream depth adds 2 to the level, i.e. 4 spaces. Wait that means each downstream depth adds 4 spaces, not 2? But we only have one depth in tests.\n\nHmm, let me re-read: \"Render each downstream child at `parent_level + 2` (note the extra level: the THIS ONE node's direct downstream children get indent = its own indent + 4 spaces). Sort siblings by PR/MR number ascending. Recurse with +2 levels per downstream depth.\"\n\nI think \"level\" here is measured in 2-space units. THIS ONE's own indent corresponds to level L (indent 2L). Child at parent_level+2 \u2192 level L+2 \u2192 indent 2L+4. Each downstream depth +2 levels = +4 spaces. Hmm, but that's ambiguous.\n\nActually wait, maybe I'm overcomplicating. Let me reconsider using \"level\" = number of 2-space indents. Upstream nodes: level 0,1,2 (indent 0,2,4 spaces). Downstream children of THIS ONE: level L+2 (indent 2L+4). And deeper: level+2 each. So each downstream depth adds 2 levels = 4 spaces? That seems odd for a tree but maybe the intent is to distinguish tree from chain.\n\nHmm, but let me reconsider the gitlab test. Path [!1, !2, !4]: L (level of THIS ONE) = 2. Child MR !3 at indent 8 spaces = level 4 = L+2. So if there were a grandchild, per \"recurse with +2 levels\" it'd be level 6 \u2192 12 spaces.\n\nBut maybe the actual intended structure is: downstream children at THIS ONE indent + 4, grandchildren at +2 more (i.e., +2 spaces)? Let me look for any other test with deeper downstream tree. Search tests for \"tree of downstream\".",
+     "type": "thinking"
+    },
+    {
+     "id": "call_5389b1fbc5934668981459f0a8cb590c",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -rn \"tree of downstream\\|DescriptionIntroStyle\\|THIS ONE\" tests/ | grep -v create_pr | grep -v create_mr | head -40"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_5389b1fbc5934668981459f0a8cb590c",
+     "content": "[exit 0]\ntests/test_gitlab_retarget_mr.py:278:              * **MR !20 (THIS ONE)**:\ntests/test_gitlab_retarget_mr.py:328:              * **MR !25 (THIS ONE)**:\ntests/test_gitlab_retarget_mr.py:374:                * **MR !30 (THIS ONE)**:\ntests/test_gitlab_retarget_mr.py:410:              * **MR !30 (THIS ONE)**:\ntests/test_github_retarget_pr.py:272:              * **PR #20 (THIS ONE)**:\ntests/test_github_retarget_pr.py:303:        self.repo_sandbox.set_git_config_key(\"machete.github.prDescriptionIntroStyle\", \"none\")\ntests/test_github_retarget_pr.py:333:        self.repo_sandbox.unset_git_config_key(\"machete.github.prDescriptionIntroStyle\")\ntests/test_github_retarget_pr.py:356:                * **PR #30 (THIS ONE)**:\ntests/test_github_retarget_pr.py:392:              * **PR #30 (THIS ONE)**:\ntests/test_github_retarget_pr.py:421:        self.repo_sandbox.set_git_config_key(\"machete.github.prDescriptionIntroStyle\", \"full\")\ntests/test_github_retarget_pr.py:435:            ## Chain of upstream PRs & tree of downstream PRs as of 2023-12-31\ntests/test_github_retarget_pr.py:437:            * **PR #15 (THIS ONE)**:\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me examine all the retarget tests to fully understand nested cases and the 'none' style behavior. Let me read test_github_retarget_pr.py from ~230 to ~460.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_a1de7163ef344d77ad9031ed09f6cb81",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "end_line": 460,
+      "path": "tests/test_github_retarget_pr.py",
+      "start_line": 230
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_a1de7163ef344d77ad9031ed09f6cb81",
+     "content": "  230              \"You can select the repository by providing some or all of git config keys:\\n\"\n  231              \"machete.github.domain, machete.github.organization, machete.github.repository, machete.github.remote\\n\"\n  232          )\n  233          assert_failure([\"github\", \"retarget-pr\"], expected_error_message)\n  234  \n  235          # branch feature_1 present in each remote, tracking data present\n  236          (\n  237              self.repo_sandbox.check_out('feature')\n  238                  .new_branch('feature_1')\n  239                  .commit('introduce feature 1')\n  240                  .push(remote='origin_1')\n  241                  .push(remote='origin_2')\n  242          )\n  243  \n  244          body = \\\n  245              \"\"\"\n  246              root\n  247                  branch-1\n  248                      feature\n  249                          feature_1\n  250              \"\"\"\n  251          rewrite_branch_layout_file(body)\n  252  \n  253          assert_success(\n  254              ['github', 'retarget-pr'],\n  255              'Base branch of PR #20 has been switched to feature\\n'\n  256              'Checking for open GitHub PRs (to determine PR chain)... OK\\n'\n  257              'Description of PR #20 has been updated\\n'\n  258          )\n  259          pr20 = github_api_state.get_pull_by_number(20)\n  260          assert pr20 is not None\n  261          assert pr20['base']['ref'] == 'feature'\n  262          assert pr20['body'] == textwrap.dedent('''\n  263              <!-- start git-machete generated -->\n  264  \n  265              # Based on PR #15\n  266  \n  267              ## Chain of upstream PRs as of 2023-12-31\n  268  \n  269              * PR #15:\n  270                `master` \u2190 `feature`\n  271  \n  272                * **PR #20 (THIS ONE)**:\n  273                  `feature` \u2190 `feature_1`\n  274  \n  275              <!-- end git-machete generated -->\n  276              # Summary''')[1:]\n  277  \n  278          # branch feature_2 is not present in any of the remotes\n  279          (\n  280              self.repo_sandbox.check_out('feature')\n  281              .new_branch('feature_2')\n  282              .commit('introduce feature 2')\n  283          )\n  284  \n  285          body = \\\n  286              \"\"\"\n  287              root\n  288                  branch-1\n  289                      feature\n  290                          feature_1\n  291                          feature_2\n  292              \"\"\"\n  293          rewrite_branch_layout_file(body)\n  294  \n  295          assert_failure([\"github\", \"retarget-pr\"], expected_error_message)\n  296  \n  297          # branch feature_2 present in only one remote: origin_1 and there is no tracking data available -> infer the remote\n  298          (\n  299              self.repo_sandbox.check_out('feature_2')\n  300              .push(remote='origin_1', set_upstream=False)\n  301          )\n  302  \n  303          self.repo_sandbox.set_git_config_key(\"machete.github.prDescriptionIntroStyle\", \"none\")\n  304          assert_success(\n  305              ['github', 'retarget-pr'],\n  306              'Base branch of PR #25 has been switched to feature\\n'\n  307              'Description of PR #25 has been updated\\n'\n  308          )\n  309          pr25 = github_api_state.get_pull_by_number(25)\n  310          assert pr25 is not None\n  311          assert pr25['base']['ref'] == 'feature'\n  312          assert pr25['body'] == ''\n  313  \n  314          # branch feature_3 present in only one remote: origin_1 and has tracking data\n  315          (\n  316              self.repo_sandbox.check_out('feature_2')\n  317                  .new_branch('feature_3')\n  318                  .commit('introduce feature 3')\n  319                  .push(remote='origin_1')\n  320          )\n  321  \n  322          body = \\\n  323              \"\"\"\n  324              root\n  325                  branch-1\n  326                      feature\n  327                          feature_1\n  328                          feature_2\n  329                              feature_3\n  330              \"\"\"\n  331          rewrite_branch_layout_file(body)\n  332  \n  333          self.repo_sandbox.unset_git_config_key(\"machete.github.prDescriptionIntroStyle\")\n  334          assert_success(\n  335              ['github', 'retarget-pr'],\n  336              'Base branch of PR #30 has been switched to feature_2\\n'\n  337              'Checking for open GitHub PRs (to determine PR chain)... OK\\n'\n  338              'Description of PR #30 has been updated\\n'\n  339          )\n  340          pr30 = github_api_state.get_pull_by_number(30)\n  341          assert pr30 is not None\n  342          assert pr30['base']['ref'] == 'feature_2'\n  343          assert pr30['body'] == textwrap.dedent('''\n  344              <!-- start git-machete generated -->\n  345  \n  346              # Based on PR #25\n  347  \n  348              ## Chain of upstream PRs as of 2023-12-31\n  349  \n  350              * PR #15:\n  351                `master` \u2190 `feature`\n  352  \n  353                * PR #25:\n  354                  `feature` \u2190 `feature_2`\n  355  \n  356                  * **PR #30 (THIS ONE)**:\n  357                    `feature_2` \u2190 `feature_3`\n  358  \n  359              <!-- end git-machete generated -->\n  360              # Summary''')[1:]\n  361  \n  362          body = \\\n  363              \"\"\"\n  364              root\n  365                  branch-1\n  366                      feature\n  367                          feature_1\n  368                          feature_2\n  369                          feature_3\n  370              \"\"\"\n  371          rewrite_branch_layout_file(body)\n  372  \n  373          assert_success(\n  374              ['github', 'retarget-pr'],\n  375              'Base branch of PR #30 has been switched to feature\\n'\n  376              'Checking for open GitHub PRs (to determine PR chain)... OK\\n'\n  377              'Description of PR #30 has been updated\\n'\n  378          )\n  379          pr30 = github_api_state.get_pull_by_number(30)\n  380          assert pr30 is not None\n  381          assert pr30['base']['ref'] == 'feature'\n  382          assert pr30['body'] == textwrap.dedent('''\n  383              <!-- start git-machete generated -->\n  384  \n  385              # Based on PR #15\n  386  \n  387              ## Chain of upstream PRs as of 2023-12-31\n  388  \n  389              * PR #15:\n  390                `master` \u2190 `feature`\n  391  \n  392                * **PR #30 (THIS ONE)**:\n  393                  `feature` \u2190 `feature_3`\n  394  \n  395              <!-- end git-machete generated -->\n  396              # Summary''')[1:]\n  397  \n  398          body = \\\n  399              \"\"\"\n  400              root\n  401                  branch-1\n  402                      feature\n  403                          feature_1\n  404                          feature_2\n  405                  feature_3\n  406              \"\"\"\n  407          rewrite_branch_layout_file(body)\n  408  \n  409          assert_success(\n  410              ['github', 'retarget-pr'],\n  411              'Base branch of PR #30 has been switched to root\\n'\n  412              'Description of PR #30 has been updated\\n'\n  413          )\n  414          pr30 = github_api_state.get_pull_by_number(30)\n  415          assert pr30 is not None\n  416          assert pr30['base']['ref'] == 'root'\n  417          assert pr30['body'] == '# Summary'\n  418  \n  419          self.repo_sandbox.check_out('feature')\n  420          self.repo_sandbox.remove_remote('origin_2')\n  421          self.repo_sandbox.set_git_config_key(\"machete.github.prDescriptionIntroStyle\", \"full\")\n  422  \n  423          assert_success(\n  424              ['github', 'retarget-pr'],\n  425              'Base branch of PR #15 has been switched to branch-1\\n'\n  426              'Checking for open GitHub PRs (to determine PR tree)... OK\\n'\n  427              'Description of PR #15 has been updated\\n'\n  428          )\n  429          pr15 = github_api_state.get_pull_by_number(15)\n  430          assert pr15 is not None\n  431          assert pr15['base']['ref'] == 'branch-1'\n  432          assert pr15['body'] == textwrap.dedent('''\n  433              <!-- start git-machete generated -->\n  434  \n  435              ## Chain of upstream PRs & tree of downstream PRs as of 2023-12-31\n  436  \n  437              * **PR #15 (THIS ONE)**:\n  438                `branch-1` \u2190 `feature`\n  439  \n  440                  * PR #20:\n  441                    `feature` \u2190 `feature_1`\n  442  \n  443                  * PR #25:\n  444                    `feature` \u2190 `feature_2`\n  445  \n  446                  * PR #35:\n  447                    `feature` \u2190 `feature_4`\n  448  \n  449              <!-- end git-machete generated -->\n  450              # Summary''')[1:]\n  451  \n  452      @staticmethod\n  453      def github_api_state_for_test_retarget_pr_root_branch() -> MockGitHubAPIState:\n  454          return MockGitHubAPIState.with_prs(\n  455              mock_pr_json(head='master', base='root', number=15)\n  456          )\n  457  \n  458      def test_github_retarget_pr_root_branch(self, mocker: MockerFixture) -> None:\n  459          self.patch_symbol(mocker, 'git_machete.code_hosting.OrganizationAndRepository.from_url', mock_from_url)\n  460          self.patch_symbol(mocker, 'urllib.request.urlopen', mock_urlopen(self.github_api_state_for_test_retarget_pr_root_branch()))",
+     "is_error": false
+    },
+    {
+     "type": "text",
+     "text": "[harness] This epoch's budget is almost used up. Make your changes now and finish with a short report."
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "I have enough understanding. Let me make the edits now. I need to:\n\n1. Add `pr_description_intro_style: str` to `CodeHostingGitConfigKeys`.\n2. Set it in github.py and gitlab.py.\n3. Rewrite `__generate_text_to_prepend_to_pr_description`.\n\nNote the `none` style test: `pr25['body'] == ''`. In retarget, __get_updated_pull_request_description is called with old_description... Actually for retarget, the description is fetched then updated. If text_to_prepend is '' then lines stays as old_description? Let me check retarget flow around 2400-2460.\n\nActually the retarget test expects body '' for style none. The old body was '# Summary'? Hmm. Let me not worry - that's the retarget flow. Actually wait, `test_github_retarget_pr_multiple_non_origin_remotes` is expected to fail for remote-selection. The style='none' test is in that same test function, so it may fail for other reasons. But my change must not break it.\n\nLet me check retarget flow: lines 2400-2460.\n\nGiven budget, let me just implement and test.\n\nLet me write the implementation. I'll add a small helper for rendering a node.\n\nNote about `utils.find_or_none` and typing. Let me write:\n\n```python\n    def __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n        spec = code_hosting_client._spec\n        style = self.__git.get_config_attr_or_none(key=spec.git_config_keys.pr_description_intro_style) or 'up-only'\n\n        if style == 'none':\n            return ''\n\n        prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n        if style != 'full' and not prs_for_base_branch:\n            return ''\n\n        # For determining the PR chain, we need to fetch all PRs from the repo.\n        # ... comment ...\n        display_name = spec.display_name\n        pr_short_name = spec.pr_short_name\n        suffix = 'tree' if style == 'full' else 'chain'\n        print(f'Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} {suffix})... ', end='', flush=True)\n        all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n        print(fmt('<green><b>OK</b></green>'))\n\n        pr_path = self.__get_path_from_pr_chain(spec, pr, all_open_prs)[::-1]  # root-first\n\n        prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n        if prs_for_base_branch:\n            prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n        current_date = utils.get_current_date()\n        if style == 'full':\n            heading = f'Chain of upstream {pr_short_name}s & tree of downstream {pr_short_name}s'\n        else:\n            heading = f'Chain of upstream {pr_short_name}s'\n        prepend += f'## {heading} as of {current_date}\\n\\n'\n\n        for level, ancestor_pr in enumerate(pr_path):\n            prepend += self.__render_pr_description_tree_node(ancestor_pr, indent='  ' * level, is_current=ancestor_pr.number == pr.number)\n\n        if style == 'full':\n            upstream_numbers = {p.number for p in pr_path}\n            prepend += self.__render_downstream_pr_tree(pr, level=len(pr_path) + 1,\n                                                        all_open_prs=all_open_prs, excluded_numbers=upstream_numbers)\n\n        prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n        return prepend\n```\n\nWait: level for downstream. pr_path has length n. THIS ONE level = n-1. Children should be at level n-1+2 = n+1. So pass `level = len(pr_path) + 1` and render children at that level, recursing at +2.\n\nHmm wait: `'  ' * (n+1)` spaces = 2n+2. For gitlab n=3 \u2192 level 4 \u2192 8 spaces. Correct. For github retarget n=1 \u2192 level 2 \u2192 4 spaces. Correct.\n\nHelper:\n```python\n    @staticmethod\n    def __render_pr_description_tree_node(pr: PullRequest, *, indent: str, is_current: bool) -> str:\n        label = pr.display_text(fmt=False)\n        if is_current:\n            label = f'**{label} (THIS ONE)**'\n        # This is Markdown content sent to the code-hosting server, so always use the Unicode arrow,\n        # regardless of whether the local terminal is in ASCII-only mode.\n        return f'{indent}* {label}:\\n{indent}  `{pr.base}` \u2190 `{pr.head}`\\n\\n'\n\n    def __render_downstream_pr_tree(self, parent_pr: PullRequest, *, level: int,\n                                    all_open_prs: List[PullRequest], excluded_numbers: Set[int]) -> str:\n        result = ''\n        children = sorted(\n            (child for child in all_open_prs\n             if child.base == parent_pr.head\n             and child.number != parent_pr.number\n             and child.number not in excluded_numbers),\n            key=lambda child: child.number)\n        for child in children:\n            result += self.__render_pr_description_tree_node(child, indent='  ' * level, is_current=False)\n            result += self.__render_downstream_pr_tree(child, level=level + 2, all_open_prs=all_open_prs,\n                                                       excluded_numbers=excluded_numbers)\n        return result\n```\n\nWait, but exclusion of the current PR: \"exclude the current PR itself\". In my code, I exclude `child.number != parent_pr.number` \u2014 but that excludes the parent itself from being its own child, not the \"current PR\". Hmm. The current PR (THIS ONE) is `pr`. Since children are based on base==head, the current PR would only appear if pr.base == parent.head for some parent, i.e. it'd form a cycle. The upstream path excludes it anyway (excluded_numbers includes pr.number). So it's covered.\n\nActually careful: excluded_numbers contains all upstream path numbers including pr. Good. Also parent_pr itself is in upstream path (since parent_pr is one of the path nodes for the top-level call; for recursion, parent_pr is a downstream child not in excluded_numbers). Could a child equal its own parent? Only if child.base == parent.head and child.head == parent.base \u2192 cycle. The `child.number != parent_pr.number` guards self. But a 2-cycle between two downstream nodes? The task says exclude anything already on the upstream path and current PR, to avoid cycles. It doesn't mention excluding ancestors in the downstream recursion. But to be safe against infinite recursion, I could also track visited nodes. However, keep minimal. Let me add a visited set to be safe\u2014actually the excluded_numbers is passed but not augmented during recursion. For tests it's fine. Let me add visited handling to avoid infinite recursion robustly: I'll use a local set of rendered numbers.\n\nLet me restructure to pass a `visited_numbers` set that accumulates. Actually simpler: in __render_downstream_pr_tree, exclude `child.number in excluded_numbers`, and pass `excluded_numbers | {child.number}` down? Hmm that would prevent the same child being rendered twice in different subtrees\u2014which could legitimately happen if tree is a DAG? In a proper chain/tree, each node's base is unique head, so no duplicates. Keep it simple but safe: add child.number to a per-call exclusion when recursing. Actually to avoid changing behavior in a way that breaks tests, let me think: tests have a simple tree. I'll just do the straightforward thing with an `excluded_numbers` that includes upstream path + current, and pass down `excluded_numbers | {child.number}` to prevent cycles. Since a node has one base, it can't be a child of two different parents unless two parents share head... possible but unusual. Adding to exclusion prevents duplicates. Fine.\n\nActually wait \u2014 there's subtlety: the top-level THIS ONE pr is in excluded_numbers (upstream path). Good. Children of THIS ONE won't include it.\n\nNow, one concern: `Set` needs importing. Check typing imports in client.py.\n\nAlso `get_config_attr_or_none` exists? Let me check the signature.\n\nLet me make the edits quickly.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "I have enough understanding. Let me make the changes now.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call_389b9e62ab6d41e0bbdae112aa24428d",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/e13_r.1.1 && grep -n \"get_config_attr_or_none\" git_machete/git_operations.py | head -3 && grep -n \"^from typing\\|^import\\|Set\\[\" git_machete/client.py | head -20"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_389b9e62ab6d41e0bbdae112aa24428d",
+     "content": "[exit 0]\n317:    def get_config_attr_or_none(self, key: str) -> Optional[str]:\n342:        if self.get_config_attr_or_none(key):\n356:        url = self.get_config_attr_or_none(f\"remote.{remote}.url\")  # 'git remote get-url' method has only been added in git v2.5.1\n1:import datetime\n2:import io\n3:import itertools\n4:import os\n5:import shlex\n6:import shutil\n7:import sys\n10:from typing import Callable, Dict, Iterator, List, Optional, Tuple\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "`Set` is not imported. I'll avoid needing Set by using `List[int]` or just use a set literal? Let me just add `Set` to typing import. Minimal.\n\nNow make edits.",
+     "type": "thinking"
+    },
+    {
+     "id": "call_f51d92b020394f40aa784106e7046975",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "git_machete/code_hosting.py",
+      "old_str": "    annotate_with_urls: str\n    force_description_from_commit_message: str\n\n    def for_locating_repo_message(self) -> str:",
+      "new_str": "    annotate_with_urls: str\n    force_description_from_commit_message: str\n    pr_description_intro_style: str\n\n    def for_locating_repo_message(self) -> str:"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_ba1718c4af844af09ff15f64087e90ca",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "git_machete/github.py",
+      "old_str": "                force_description_from_commit_message='machete.github.forceDescriptionFromCommitMessage',\n            )",
+      "new_str": "                force_description_from_commit_message='machete.github.forceDescriptionFromCommitMessage',\n                pr_description_intro_style='machete.github.prDescriptionIntroStyle',\n            )"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_2bfebed4543044e494e5aa4ee2249b7b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "git_machete/gitlab.py",
+      "old_str": "                force_description_from_commit_message='machete.gitlab.forceDescriptionFromCommitMessage',\n            )",
+      "new_str": "                force_description_from_commit_message='machete.gitlab.forceDescriptionFromCommitMessage',\n                pr_description_intro_style='machete.gitlab.mrDescriptionIntroStyle',\n            )"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_f51d92b020394f40aa784106e7046975",
+     "content": "Edited git_machete/code_hosting.py",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_ba1718c4af844af09ff15f64087e90ca",
+     "content": "Edited git_machete/github.py",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_2bfebed4543044e494e5aa4ee2249b7b",
+     "content": "Edited git_machete/gitlab.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Now the main function rewrite:\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call_6d28561206d24d5bbf7a9ebfa4958916",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "new_str": "    def __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n        spec = code_hosting_client._spec\n        style = self.__git.get_config_attr_or_none(key=spec.git_config_keys.pr_description_intro_style) or 'up-only'\n        if style == 'none':\n            return ''\n\n        prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n        # A chain-only (`up-only`) intro is only renderable if the base branch has an open PR.\n        # A full intro can always be rendered (just the current PR, plus its downstream tree).\n        if style != 'full' and len(prs_for_base_branch) < 1:\n            return ''\n\n        # For determining the PR chain/tree, we need to fetch all PRs from the repo.\n        # We could just fetch them straight away... but this list can be quite long for commercial monorepos,\n        # esp. given that GitHub and GitLab limit the single page to 100 PRs (so multiple HTTP requests would be needed).\n        # As a slight optimization, let's fetch the full PR list only if a generated block is actually going to be rendered.\n        display_name = spec.display_name\n        pr_short_name = spec.pr_short_name\n        suffix = 'tree' if style == 'full' else 'chain'\n        print(f'Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} {suffix})... ', end='', flush=True)\n        all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n        print(fmt('<green><b>OK</b></green>'))\n\n        # `__get_path_from_pr_chain` returns the current PR followed by its ancestors; reverse for a root-first layout.\n        pr_path = self.__get_path_from_pr_chain(spec, pr, all_open_prs)[::-1]\n\n        prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n        if prs_for_base_branch:\n            prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n        current_date = utils.get_current_date()\n        if style == 'full':\n            heading = f'Chain of upstream {pr_short_name}s & tree of downstream {pr_short_name}s'\n        else:\n            heading = f'Chain of upstream {pr_short_name}s'\n        prepend += f'## {heading} as of {current_date}\\n\\n'\n\n        for level, ancestor_pr in enumerate(pr_path):\n            prepend += self.__render_pr_description_node(ancestor_pr, indent='  ' * level, is_current=ancestor_pr.number == pr.number)\n\n        if style == 'full':\n            prepend += self.__render_downstream_pr_tree(\n                pr, level=len(pr_path) + 1, all_open_prs=all_open_prs,\n                excluded_numbers={pr_on_path.number for pr_on_path in pr_path})\n\n        prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n        return prepend\n\n    @staticmethod\n    def __render_pr_description_node(pr: PullRequest, *, indent: str, is_current: bool) -> str:\n        label = pr.display_text(fmt=False)\n        if is_current:\n            label = f'**{label} (THIS ONE)**'\n        # This is Markdown content sent to the code-hosting server, so always use the Unicode arrow,\n        # regardless of whether the local terminal is in ASCII-only mode.\n        return f'{indent}* {label}:\\n{indent}  `{pr.base}` \u2190 `{pr.head}`\\n\\n'\n\n    def __render_downstream_pr_tree(self, parent_pr: PullRequest, *, level: int,\n                                    all_open_prs: List[PullRequest], excluded_numbers: Set[int]) -> str:\n        result = ''\n        children = sorted(\n            (child for child in all_open_prs\n             if child.base == parent_pr.head\n             and child.number != parent_pr.number\n             and child.number not in excluded_numbers),\n            key=lambda child: child.number)\n        for child in children:\n            result += self.__render_pr_description_node(child, indent='  ' * level, is_current=False)\n            result += self.__render_downstream_pr_tree(\n                child, level=level + 2, all_open_prs=all_open_prs, excluded_numbers=excluded_numbers | {child.number})\n        return result\n",
+      "old_str": "    def __generate_text_to_prepend_to_pr_description(self, code_hosting_client: CodeHostingClient, pr: PullRequest) -> str:\n\n        prs_for_base_branch = code_hosting_client.get_open_pull_requests_by_head(LocalBranchShortName(pr.base))\n        if len(prs_for_base_branch) < 1:\n            return ''\n        # For determining the PR chain, we need to fetch all PRs from the repo.\n        # We could just fetch them straight away... but this list can be quite long for commercial monorepos,\n        # esp. given that GitHub and GitLab limit the single page to 100 PRs (so multiple HTTP requests would be needed).\n        # As a slight optimization, let's fetch the full PR list only if the current PR has a base PR at all.\n        config = code_hosting_client._spec\n        display_name = config.display_name\n        pr_short_name = config.pr_short_name\n        print(f'Checking for open {display_name} {pr_short_name}s (to determine {pr_short_name} chain)... ', end='', flush=True)\n        all_open_prs: List[PullRequest] = code_hosting_client.get_open_pull_requests()\n        print(fmt('<green><b>OK</b></green>'))\n        pr_path = self.__get_path_from_pr_chain(config, pr, all_open_prs)\n\n        prepend = f'{self.START_GIT_MACHETE_GENERATED_COMMENT}\\n\\n'\n        prepend += f'# Based on {prs_for_base_branch[0].display_text(fmt=False)}\\n\\n'\n        current_date = utils.get_current_date()\n        prepend += f'## Full chain of {pr_short_name}s as of {current_date}\\n\\n'\n        for ancestor_pr in pr_path:\n            # This is Markdown content sent to the code-hosting server, so always use the Unicode arrow,\n            # regardless of whether the local terminal is in ASCII-only mode.\n            prepend += f'* {ancestor_pr.display_text(fmt=False)}:\\n  `{ancestor_pr.head}` \u2794 `{ancestor_pr.base}`\\n'\n        prepend += '\\n'\n        prepend += f'{self.END_GIT_MACHETE_GENERATED_COMMENT}\\n'\n        return prepend\n",
+      "path": "git_machete/client.py"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_6d28561206d24d5bbf7a9ebfa4958916",
+     "content": "Edited git_machete/client.py",
+     "is_error": false
+    }
+   ]
+  }
+ ]
+}

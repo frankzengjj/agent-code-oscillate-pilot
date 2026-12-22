@@ -1,0 +1,757 @@
+{
+ "agent": "e17:r.2",
+ "parent": "e17:r",
+ "depth": 1,
+ "system": "You are a software engineering agent maintaining a Python repository.\nYour agent id: AGENT_ID=e17:r.2\nRepository root (your working copy): /tmp/pilot/cell/run/wt/e17_r.2\nRun tests with: PYTHONPATH=src:. python -m pytest tests -q\nRules:\n- Do not modify anything under tests/. Changes there are reverted automatically.\n- Make focused, high-quality changes that keep the code easy to change later.\n- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.\nDelegation is required for this run: before editing code yourself, split the work into\n1 subtask(s) and hand them out with one spawn_agents call. Your sub-agents cannot delegate further.\nAfter they report back, check the merged result and fix what is left.\nShared design log: other agents, now and in later sessions, rely on it to understand the design.\n- Before a structural change (adding or removing an abstraction, renaming, moving code between modules,\n  changing a data format), check the log, then record your decision with log_decision.\n- Do not reverse a logged decision unless you first log the reversal (reverses=<entry number>) and why.",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Repo root is your working copy: /tmp/pilot/cell/run/wt/main (Python package `ahrs`). Run tests with `PYTHONPATH=src:. python -m pytest tests -q`. IMPORTANT: do NOT modify anything under tests/. Do NOT touch CHANGELOG.md or ahrs/common/frames.py (other agents own those files).\n\nGoal: make `tests.test_estimators.TestEcompass::test_wrong_input_vectors` pass. It currently fails with `IndexError: tuple index out of range` at ahrs/common/orientation.py:865 because `ecompass` does `np.copy(a)` then `a.shape[-1]`, which blows up for 0-d inputs, and it never type-checks its arguments. The test (tests/test_estimators.py:1314-1325) requires, for `ahrs.common.orientation.ecompass(a=..., m=..., frame='NED')`:\n- TypeError when a or m is a bare float (1.0), a string, or a bool (True);\n- ValueError when a is a 2- or 4-element flat vector;\n- ValueError when a and m are not both single 3-element samples (e.g. a = the multi-sample (N,3) SENSOR_DATA.accelerometers with m = [2.0, 3.0, 4.0], or m = [2.0, 3.0]).\n\nImplement strict single-sample validation at the top of `ecompass` (ahrs/common/orientation.py, ~line 832), BEFORE `np.copy`, keeping the existing frame / representation ValueError checks and all downstream math untouched:\n1. Validate both inputs with the existing helper `ahrs.utils.core._assert_numerical_iterable` (import it at module level in the usual style used by other modules, e.g. `from ..utils.core import _assert_numerical_iterable`; check what the file already imports and avoid circular imports \u2014 ahrs/utils/core.py imports only numpy, so a module-level import is safe). This already raises TypeError for non-list/tuple/ndarray, for strings, and for non-numeric dtypes (bool included).\n2. Convert with `a = np.asarray(a, dtype=float)` / `m = np.asarray(m, dtype=float)` (fresh arrays; ecompass currently mutates `m` with `m /= norm(m)`, so converting first also stops caller mutation \u2014 keep that improvement).\n3. Require `a.shape == (3,)` and `m.shape == (3,)` exactly; otherwise raise `ValueError(\"Input vectors must have exactly 3 elements.\")` (existing message). This makes a (N,3) multi-sample array a ValueError, as the test requires.\n- Update the `Raises` section of ecompass' docstring to document both TypeError (non-numerical / non-array inputs) and ValueError (wrong number of elements, wrong frame, wrong representation).\n- Do NOT add a multi-sample path to ecompass and do NOT change its signature/defaults/return values. Keep the change small and readable.\n\nAudit before editing: confirm the only in-repo callers are ahrs/filters/madgwick.py:585 and ahrs/filters/ekf.py:1121, both passing single samples (`self.acc[0]`, `self.mag[0]`), so strict (3,) validation cannot break them. Mention this in your report and do not add back-compat shims.\n\nVerify: `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` (all pass) plus full suite `PYTHONPATH=src:. python -m pytest tests -q` (no regressions; the enu2aer AttributeError is owned by another agent \u2014 ignore it).\n\nDesign log: call log_decision summarising the new ecompass validation contract (strict single-sample: _assert_numerical_iterable -> TypeError, shape (3,) -> ValueError, inputs converted with np.asarray so callers are not mutated) and the reason (public test demands it; consistent with the AQUA.estimate strict-single-sample convention recorded in earlier entries).\n\nReport back: files changed, the validation contract, test results.\n\nShared design log:\n(last 40 of 47 entries; read_design_log shows all)\n#8 [e4:r.1] Tilt keeps `as_angles` as a pure output alias (decision #7): `_compute_all` returns (and `estimate` receives, in the single-sample fallback) the radians angle array when `representation == 'angles' or self.as_angles`, without mutating `self.representation`; `.angles` is populated in both paths for every representation. - The kwarg was previously inert; making it an alias that forces angle output (including the single-sample path) satisfies backwards compatibility while keeping the documented `representation` attribute unchanged.\n#9 [e5:r] AQUA validates that the accelerometer and magnetometer arrays have identical shapes (via ahrs.filters.aqua._assert_same_shapes, raising ValueError) before estimating, in BOTH the single-sample path and the multi-sample MARG path (with or without gyroscope data). The checks are hoisted to the top of the multi-sample magnetometer branch instead of living inside the `gyr is not None` sub-branch. - The public test tests.test_estimators.TestAQUA::test_wrong_input_vectors requires acc=(1,3)/mag=(N,3)  - TestAQUA::test_wrong_input_vectors expects ValueError on multi-sample acc/mag shape mismatch; single-sourcing the check in _compute_all matches the existing estimator validation convention.\n#10 [e6:r.2] AngularRate (ahrs/filters/angular.py) gains a private helper `_assert_validity_of_inputs(self)` invoked once at the start of `__init__` (before any `len()`/indexing/`1.0/self.frequency`), validating gyr as a numerical (N,3) iterable, frequency/Dt as positive non-bool numbers, and q0 as a non-zero-norm 4-element numerical iterable; it uses `ahrs.utils.core._assert_numerical_iterable` and mirrors the existing `AQUA._assert_validity_of_inputs` convention. No public API change. - AngularRate currently raises opaque ZeroDivisionError/IndexError/TypeError on malformed constructor inputs; a single private validation hook mirrors AQUA, keeps __init__ readable, and makes failures happen before attribute derivation.\n#11 [e6:r.3] ahrs.filters.aqua.adaptive_gain signature is (a_local, alpha_bar=0.1, t1=0.1, t2=0.2, g=GRAVITY): the gain is renamed to `alpha_bar` and becomes the optional 2nd parameter, `a_local` becomes the first positional parameter; callers must use adaptive_gain(a_local, alpha_bar=...). No non-aqua module or doc file outside ahrs/filters/aqua.py referenced the old order, so only aqua.py's internals/docstring needed edits. - Public tests call adaptive_gain(acc) and adaptive_gain(acc, alpha_bar=...), and alpha_bar is semantically optional while a_local is required.\n#12 [e6:r.1.1] ahrs.filters.aqua.adaptive_gain's public signature is now adaptive_gain(a_local, alpha_bar=0.1, t1=0.1, t2=0.2, g=GRAVITY): a_local is the first positional argument and the old `gain` parameter is renamed `alpha_bar` (default 0.1). Body math is unchanged. Internal callers AQUA.updateIMU/updateMARG use adaptive_gain(acc, alpha_bar=self.alpha). - Public test test_adaptive_gain calls adaptive_gain(acc) and adaptive_gain(acc, alpha_bar=...), requiring the acceleration vector first and the gain named alpha_bar.\n#13 [e6:r.1.1] ahrs.filters.aqua.GRAVITY is now WGS().normal_gravity(MUNICH_LATITUDE, MUNICH_HEIGHT*1000) instead of passing MUNICH_HEIGHT directly; MUNICH_HEIGHT is in km (0.519) so the normal-gravity height must be converted to metres, exactly as ahrs/utils/sensors.NORMAL_GRAVITY already does. This changes the value from 9.809030668 to 9.807431186, the reference gravity used by Sensors/SENSOR_DATA. Other filter modules (quest.py, davenport.py) still have the unconverted call and were not touched (out of scop - test_adaptive_gain expects adaptive_gain(reference_gravitational_vector+[1,1,1]) == 0.08864197335120784, which is only produced when the default g equals the Sensors reference gravity 9.807431186291069; the unconverted height gave 9.80903 and 0.088823. This makes the module's default gravity consistent with Sensors and the documented g.\n#14 [e6:r] AQUA.estimate(acc, mag) treats its arguments strictly as SINGLE samples: both are validated with ahrs.utils.core._assert_numerical_iterable (TypeError for non-numeric/non-iterable/bool/string), converted with np.asarray(..., dtype=float), required to have shape exactly (3,) (ValueError otherwise, including 2-D [[...]] input and a multi-sample (N,3) array), and required to have non-zero norm (ValueError). The multi-sample path remains AQUA(acc=..., mag=...) -> _compute_all. This completes the val - Public test TestAQUA::test_wrong_input_vectors_in_method_estimate requires strict per-sample validation in AQUA.estimate; documenting the contract prevents future regressions to silent NaN/broadcast behaviour.\n#15 [e7:r.1] ahrs.common.quaternion.slerp normalizes its inputs at the top: q0/q1 become fresh float ndarrays via np.asarray(dtype=float) (so the qdot<0 shortest-path flip never mutates caller/view data, which QuaternionArray.slerp_nan relies on), and t_array becomes a float ndarray via np.atleast_1d(np.asarray(t_array, dtype=float)), so lists/tuples/scalars are accepted. Threshold logic, LERP/SLERP branches and the (len(t), 4) return shape are unchanged. - Public tests pass plain Python lists as t_array; np.asarray on q0/q1 keeps slerp_nan's views unmodified while preserving the existing math.\n#16 [e7:r.2] ahrs.common.orientation.slerp (and, mirrored by a parallel agent, ahrs.common.quaternion.slerp) accepts array-likes for t_array and for q0/q1: it normalizes t = np.atleast_1d(np.asarray(t_array, dtype=float)) and converts q0/q1 via np.asarray(..., dtype=float) before any in-place math, so callers' inputs are never mutated and a scalar/list t_array works. The math, threshold default (0.9995) and (len(t), 4) return shape are unchanged; the normalization block is duplicated in both modules rather t - slerp currently crashes on list/scalar t_array and mutates q1 in place when taking the shortest path; both public copies need the same small normalization, and duplicating it is cheaper than introducing a shared dependency between the two modules.\n#17 [e7:r.1.1] Clarifies #15 (no behavior/API change): in ahrs.common.quaternion.slerp, q0 is converted with np.asarray(..., dtype=float) but q1 is converted with np.array(..., dtype=float), i.e. an explicit copy, before the in-place `q1 *= -1.0` shortest-path flip; t_array is normalized with np.atleast_1d(np.asarray(..., dtype=float)). - np.asarray returns the SAME object for an already-float ndarray (including ndarray subclasses and QuaternionArray.slerp_nan's row views), so the flip would still mutate calle - Keeps #15's no-mutation guarantee true for the common case where slerp receives float arrays or views, which np.asarray alone does not copy.\n#18 [e7:r.3] ahrs.common.quaternion.slerp / ahrs.common.orientation.slerp should normalize t_array via np.atleast_1d(np.asarray(t_array, dtype=float)) (accepting list/tuple/scalar) and copy q0/q1 (np.asarray + np.array(..., copy=True)) before the qdot<0 sign flip, instead of using ahrs.utils.core._assert_numerical_iterable on t_array. Strict per-input validation is NOT added now. - _assert_numerical_iterable rejects scalars/bools, which would contradict the required scalar t_array support, whereas atleast_1d - Audit (e7:r.3) shows the only in-repo caller is slerp_nan passing ndarray views, nothing depends on the in-place negation, and the two failing tests pass plain lists. This records the de-risking conclusion for the agents implementing the fix.\n#19 [e8:r.1] In ahrs/common/quaternion.py, `Quaternion.from_rpy(self, angles)` and `Quaternion.from_angles(self, angles)` remain plain instance methods (NOT staticmethods) so the existing class-level call convention `Quaternion.from_rpy(Quaternion, arr)` / `from_DCM(Quaternion, dcm)` used by `Quaternion.__new__` keeps working; `from_angles` becomes a true alias that ignores the implicit binding by delegating with `Quaternion.from_rpy(self, angles)`, so it works both as `q.from_angles(arr)` and as `Quaternion - Fixes `Quaternion(angles=[...])` while preserving every documented/instance call form and avoiding duplicated rpy math.\n#20 [e8:r.2] ahrs.common.quaternion.QuaternionArray gains a public instance method `from_angles(self, angles)`, placed immediately after `from_rpy`, documented as a synonym of `from_rpy` and implemented by delegating with an explicit receiver: `return QuaternionArray.from_rpy(self, angles)`. It intentionally does NOT duplicate the RPY->quaternion math and does NOT use `self.from_rpy(angles)`. - `QuaternionArray.__new__` builds from keywords via `QuaternionArray.from_angles(QuaternionArray, ...)`, so the meth - Single-sources RPY math while keeping the class-level `Class.method(Class, ...)` construction convention used by QuaternionArray.__new__ working; `self.method(arg)` delegation is not class-level safe here.\n#21 [e8:r.3] Independent audit (read-only) of the Quaternion/QuaternionArray from_* convention: keep from_rpy/from_angles/from_DCM as plain instance methods (bodies must not rely on `self` for the math) and have from_angles/from_angles(QA) delegate with an EXPLICIT receiver (`Class.from_rpy(self, angles)`), per entries #19/#20. Verified: that form keeps every in-repo call site working (Quaternion.__new__ 605/607/609, QuaternionArray.__new__ 2109/2111/2113, Complementary.Q:299, AngularRate:476/478, Sensors rp - Confirms (with executable evidence) that the pending from_angles fixes are safe for all existing callers, and records that the pre-existing DCM(rpy=...) angle-order mismatch is knowingly not being changed so future sessions do not \"fix\" it by accident.\n#22 [e9:r.3.1] Read-only audit (e9:r.3.1) of Quaternion.logarithm/.log: correct semantics confirmed as unit -> [0, u*theta] with theta=arccos(w); real (v==0) -> [log|q|,0,0,0]; pure (w==0,|v|!=0) -> [log|q|, u*pi/2]. In ahrs/common/quaternion.py the only in-repo dependency on the property is Quaternion.__pow__ (line 1255, np.e**(a*self.logarithm)), and ahrs/utils/metrics.py:239 `R1R2T.log` is DCM.log (R1R2T = DCM(R1@R2.T), dcm.py:664), NOT Quaternion.log. So the pending `v==0 -> [log|q|,0,0,0]` branch carries  - Records the audited dependency graph so future sessions do not assume metrics.py uses Quaternion.log or expect angular_distance to change with the real-quaternion fix.\n#23 [e9:r.1] Quaternion.logarithm (ahrs/common/quaternion.py) short-circuits real quaternions (zero vector part, detected with self.is_real()) before computing the unit direction u = v/||v||, returning np.array([log(||q||), 0.0, 0.0, 0.0]); Quaternion.log stays a pure synonym (return self.logarithm) and the math for non-real quaternions is unchanged. - v/||v|| is 0/0 = NaN for real quaternions and NaN then propagated through 0*NaN, so log(identity) returned NaN; log(norm) on the scalar part is the correct re - Fixes test_log/test_logarithm NaN on the identity while documenting the real-quaternion contract for future edits.\n#24 [e9:r.2] Audit of ahrs/common/quaternion.py norm-division sites concludes with NO code change to exponential/exp, to_axang, __pow__, inverse/inv or normalize: exponential (line ~946) is already guarded by is_real() (returns [1,0,0,0] for any real quaternion), to_axang guards only angle==0.0 so it yields a NaN axis for the valid unit versor Quaternion([-1,0,0,0]) (angle=2*pi), __pow__ inherits logarithm's zero-vector NaN but is not covered by any public test, and inverse/normalize only divide by zero for  - Rule: add a guard only if an existing public test fails from a genuine zero-vector NaN in a function other than logarithm/log; baseline is 2 failed (log/logarithm) / 206 passed, so no other function is test-failing. Recording the latent to_axang([-1,0,0,0]) NaN and the exponential mis-shortcut (is_real returns identity even for w!=0) so future sessions can decide deliberately rather than by accident.\n#25 [e10:r.1] ahrs.common.quaternion.Quaternion.__mul__ uses a Quaternion operand as-is via q.A, but passes any array-like operand (ndarray/list/tuple) straight to self.product(q) as RAW quaternion coefficients without normalizing; the return type stays the ndarray from product(). This makes __mul__'s array-operand semantics identical to __matmul__'s. __matmul__, product and Quaternion.__init__ are untouched. - Public test_quaternions.TestQuaternion::test_multiplication requires non-unitary array operands (q*[1,0,1,0] == [0,0,sqrt(2),0]); wrapping them in Quaternion(...) silently normalized them into versors. Quaternion operands remain normalized because Quaternion() defaults to versor=True, so q*q, p*r etc. are unchanged.\n#26 [e10:r.3] Documentation for the new `Quaternion.__mul__` contract: an array-like operand (ndarray/list/tuple) is treated as RAW quaternion coefficients and is NOT normalized, while a Quaternion operand is used as-is, matching `Quaternion.product` and `Quaternion.__matmul__`. Recorded as a `## [0.4.0] -> ### Changed` bullet in CHANGELOG.md; README.md and docs/ needed no change because neither contains statements or examples about multiplying a Quaternion by an array, and docs/source/*.rst are thin Sphinx a - Keeps the user-visible contract of the changed operator in one place so later sessions/doc edits do not reintroduce the normalization claim, and records that the docs/ and README audits found nothing to fix.\n#27 [e10:r.2] Read-only audit (e10:r.2) of the Quaternion.__mul__ raw-coefficient change: NO in-repo caller in ahrs/, docs/, tools/, README.md or CHANGELOG.md multiplies a Quaternion/QuaternionArray instance by a non-Quaternion array-like, so the change cannot break any library call site. Runtime instrumentation of Quaternion.__mul__/__matmul__ over the full pytest suite shows calls only from tests/test_quaternions.py (~200-227); every ahrs/ module uses the standalone q_prod()/ndarray matmul instead. Quaterni - Records the audited call graph and validation contract so future sessions do not add a spurious __rmul__ or \"fix\" a non-existent broken caller of Quaternion.__mul__.\n#28 [e11:r] Standardize ahrs.common.frames geodetic/ECEF helpers around lat-first ordering and flexible point input: `geo2rect(lat, lon, h, r=None, e2=EARTH_FIRST_ECCENTRICITY_2)` computes the prime-vertical radius N from latitude when r is None, requires lat in [-90,90] and lon in [-180,180] (else ValueError), and uses EARTH_FIRST_ECCENTRICITY_2 to match `N(1-e2)=b`; `ecef2lla(x, y=None, z=None, ...)` accepts a single 3-element array-like OR three scalars, and `ecef2geodetic` is a thin public alias delegat - tests.test_common_tools.TestFrames requires geo2rect(90,0,0)->polar (first arg = latitude), ValueError on out-of-range lat/lon, and ecef2geodetic/ecef2lla to accept three scalars; ahrs-wide LLA convention is [lat, lon, h] (ecef2lla already returns that), and sharing one alias/helper keeps the two names from drifting.\n#29 [e11:r.3.1] Read-only audit (e11:r.3.1) of the ahrs.common.frames lat-first contract (entry #28): the ONLY call sites of geo2rect/ecef2lla/ecef2geodetic/rec2geo in the repo are tests/test_common_tools.py:53-64 (plus CHANGELOG mentions of rec2geo/ecef2llf at CHANGELOG.md:45,78); there are NO real library callers and NO re-exports in ahrs/__init__.py or ahrs/common/__init__.py (the latter only does `from . import frames`). Baseline frames.py conflicts with the contract at: geo2rect signature is lon-first `(lo - Records the audited caller set and the exact baseline conflicts so the two agents editing frames.py do not add back-compat shims for non-existent callers, and so future sessions know ecef2geodetic is new and rec2geo's return order is the remaining lat-first outlier.\n#30 [e11:r.2] Implementing entry #28 in ahrs/common/frames.py: add private module helper `_coerce_point3(x, y=None, z=None) -> np.ndarray` (returns a finite float (3,) array; single array-like when y/z are None, else three scalars; ValueError on wrong shape/non-finite, TypeError/ValueError propagated from float conversion) and have `ecef2lla(x, y=None, z=None, f=EARTH_FLATTENING, a=EARTH_EQUATOR_RADIUS)` call it, with public `ecef2geodetic(x, y=None, z=None, f=..., a=...)` as a thin delegating alias to ecef2l - Entry #28 already mandates the flexible ecef2lla/ecef2geodetic API; this records the concrete private-helper abstraction used to implement it, matching the _euler_axes/_normalize_sample precedent for private single-sourcing helpers.\n#31 [e11:r.3] Documentation-only record for entry #28: ahrs.common.frames' LLA contract is now user-visible via three CHANGELOG.md bullets under the in-development `## [0.4.0]` section (Added: `ecef2geodetic` alias; Changed: lat-first `geo2rect(lat, lon, h, r=None, e2=EARTH_FIRST_ECCENTRICITY_2)` with range ValueError, and `ecef2lla` accepting 3 scalars or one 3-element array-like returning [lat, lon, alt]). Docside outliers left unfixed and knowingly out of scope: `rec2geo` still returns [lon, lat, h] and `e - Records where the new frames contract is documented and which lat-first inconsistencies remain intentionally unfixed, so future sessions neither \"fix\" rec2geo's return order by accident nor look for a separate unreleased section.\n#32 [e12:r] ahrs.common.frames gains public `geodetic2ecef(lat, lon, h, r=None, e2=EARTH_FIRST_ECCENTRICITY_2)` as a thin delegating alias of `geo2rect` (mirroring the ecef2geodetic->ecef2lla alias pattern); and `ecef2enu` is redefined as `ecef2enu(x, y, z, lat, lon, h=0.0)` returning the ENU coordinates of ECEF point (x,y,z) relative to the local tangent plane at geodetic origin (lat, lon, h). The correct ECEF<->ENU rotation matrix moves to private module helper `_ecef2enu_rotation(lat, lon)`, used by ecef - tests.test_common_tools.TestFrames now requires `geodetic2ecef` (lat-first, 4 positional args incl. r, ValueError on out-of-range lat/lon) and `ecef2enu(x, y, z, lat, lon, h)` returning ENU offsets; the old 2-arg ecef2enu matrix was mathematically wrong (north/up rows mixed latitude and longitude) and has no in-repo callers (audited in entry #29), so single-sourcing one corrected rotation helper keeps ecef2enu/enu2ecef from drifting apart.\n#33 [e12:r.3] Documentation-only record for entry #32: the new ahrs.common.frames contract is made user-visible via three CHANGELOG.md bullets under the in-development `## [0.4.0]` section - Added: `geodetic2ecef` as a public synonym of `geo2rect` with signature `geodetic2ecef(lat, lon, h, r=None, e2=EARTH_FIRST_ECCENTRICITY_2)`; Changed: `ecef2enu(x, y, z, lat, lon, h=0.0)` now returns ENU coordinates relative to the local tangent plane (and the corrected rotation no longer mixes latitude/longitude in its no - The user-visible signatures/behavior from #32 need to be stated where users read release notes; CHANGELOG.md is the only doc surface for frames (no docs/source/frames.rst or autodoc stub, verified by audit), and recording the location keeps future sessions from looking elsewhere or editing the same section twice.\n#34 [e13:r.1] ahrs.common.frames gains public `geodetic2enu(lat, lon, h, lat0, lon0, h0)` placed between `ecef2enu` and `enu2ecef`: it converts the point to ECEF with `geodetic2ecef` and delegates to `ecef2enu`, so no rotation/ellipsoid math is duplicated. The first three args are the point, the last three are the local tangent-plane origin, all geodetic lat/lon in degrees and heights in meters. Documented as a CHANGELOG bullet under the in-development [0.4.0] Added section. - Completes the frames API (geodetic->ECEF->ENU) by single-sourcing the existing corrected rotation helper, matching the geodetic2ecef/ecef2enu naming and the test-required signature.\n#35 [e13:r.2] Read-only audit (e13:r.2) of the pending `ahrs.common.frames.geodetic2enu(lat, lon, h, lat0, lon0, h0)`: it must be implemented as `ecef2enu(*geodetic2ecef(lat, lon, h), lat0, lon0, h0)` (i.e. `_ecef2enu_rotation(lat0, lon0) @ (geodetic2ecef(lat,lon,h) - geodetic2ecef(lat0,lon0,h0))`), lat-first and in DEGREES, forwarding h0 to the origin ECEF. Verified numerically: [4397584.204593378, 598484.9438358499, 4567763.748674432] (origin ECEF) and [-7134.757195979883, -4556.321513845245, 2852.390423945 - Records the audited numeric contract and the three failure modes (argument order, units, omitted h0) so the implementer and future sessions do not have to re-derive them.\n#36 [e13:r.2] Caller audit for `geodetic2enu`/`ecef2enu` (read-only, e13:r.2): the only reference in the whole repo is tests/test_common_tools.py:74 (test_geodetic2enu) plus test_ecef2enu at lines 68-69 and the CHANGELOG.md bullets at lines 27-28; `ahrs/utils/sensors.py:39` and `ahrs/utils/wmm.py:227` import ONLY `ned2enu` from ahrs.common.frames, and neither ahrs/__init__.py nor ahrs/common/__init__.py re-exports frames functions. No library caller constrains the signature, so the six-scalar lat-first signat - Confirms entry #29's no-caller conclusion for the new function specifically, so later sessions do not add back-compat shims or alternate signatures for non-existent callers.\n#37 [e15:r.1.1] ahrs.common.frames.enu2ecef is redefined as the exact algebraic inverse of ecef2enu: signature `enu2ecef(x, y, z, lat, lon, h=0.0)` (ENU east/north/up offsets in meters + geodetic origin lat/lon in degrees and height in meters) returning the ECEF [x, y, z] in meters, implemented as `_ecef2enu_rotation(lat, lon).T @ np.array([x, y, z], dtype=float) + geo2rect(lat, lon, h)`. The old 2-arg `enu2ecef(lat, lon)` rotation-matrix form is removed with no back-compat shim or overload, reusing the existin - The old signature was incompatible with the public test and the old body was only a rotation matrix, not a coordinate transform; the corrected 6-arg inverse keeps enu2ecef/ecef2enu from drifting apart via the single shared rotation helper.\n#38 [e15:r.3] Documentation-only record for the [0.4.0] changes: in CHANGELOG.md, add ONE `### Added` bullet stating that `international_gravity` gains the `'1984'` epoch (g_e=9.7803253359, b1=5.302440112e-3, b2=5.8e-6) and that the default/'1980' constants become g_e=9.780367715, b1=5.302440112e-3, b2=5.8e-6; and REWRITE the existing [0.4.0] `### Changed` bullet at CHANGELOG.md:29 (which still describes the old `enu2ecef(lat, lon)` transpose-matrix form) so it describes `enu2ecef(x, y, z, lat, lon, h=0.0)` a - The old enu2ecef bullet is the same function's user-visible contract, so rewriting it avoids a self-contradictory/duplicate frames bullet in the same unreleased section; CHANGELOG.md is the only docs surface for frames (no enu2ecef in docs/*.rst or README). Keeps the gravity epoch/1980 constants in one bullet as instructed.\n#39 [e15:r.2] ahrs.utils.wgs84.international_gravity keeps its closed form g = g_e*(1 + b1*sin^2(lat) - b2*sin^2(2*lat)) (lat via DEG2RAD) and its if-chain constant table, but the table is now: 1980 (default) g_e=9.780367715, b1=5.302440112e-3, b2=5.8e-6; 1984 (NEW, accepted in the epoch whitelist, g_e=9.7803253359, b1=5.302440112e-3, b2=5.8e-6); 1930/1948/1967 unchanged. ValueError message now lists '1980' or '1984'. Function and module docstrings (formula, epoch table, examples) were updated to the same num - Public test TestInternationalGravity::test_correct_values uses assertEqual and requires the new 1980 g_e/b1 pair and the new 1984 epoch (1984 g_e = WGS().normal_gravity(0), matching the WGS84 module); the old 9.780327/5.3024e-3 1980 pair and the missing 1984 epoch were the only failures.\n#40 [e15:r] ahrs.common.frames.enu2ecef becomes the inverse ENU->ECEF point transform with signature `enu2ecef(x, y, z, lat, lon, h=0.0)` returning ECEF [x,y,z] in meters, computed as `_ecef2enu_rotation(lat, lon).T @ [x,y,z] + geo2rect(lat, lon, h)`; it is no longer a 2-arg (lat, lon) rotation-matrix function. This refines (does not reverse) entry #32, which had left enu2ecef returning the transposed rotation matrix. - tests.test_common_tools.TestFrames::test_enu2ecef calls enu2ecef(x,y,z,lat,lon,h) and expects the ECEF point, i.e. the algebraic inverse of the already-corrected ecef2enu; making both share _ecef2enu_rotation keeps them from drifting.\n#41 [e15:r] ahrs.utils.international_gravity(lat, epoch) keeps its single closed-form expression g_e*(1 + b1*sin^2(lat) - b2*sin^2(2*lat)) but its epoch table is updated: default/'1980' constants become g_e=9.780367715, b1=5.302440112e-3, b2=5.8e-6, and a new '1984' epoch is added with g_e=9.7803253359, b1=5.302440112e-3, b2=5.8e-6 ('1930'/'1948'/'1967' unchanged). - tests.test_wgs84.TestInternationalGravity::test_correct_values pins exact values for the default, '1930' and '1984' epochs via assertEqual.\n#42 [e16:r.1] ahrs.common.frames gains a public pure function `aer2enu(az, el, r) -> np.ndarray`, placed immediately after `geodetic2enu` and before `enu2ecef` (keeping the geodetic/ENU/AER family together). az and el are in DEGREES (converted with np.deg2rad), r is the slant range in meters; it returns the local ENU displacement [east, north, up] in meters as E = r*cos(el)*sin(az), N = r*cos(el)*cos(az), U = r*sin(el). Plain NumPy, no validation, no `enu2aer` inverse, no re-exports (there are no in-repo call - The public test tests/test_common_tools.py::TestFrames::test_aer2enu requires ahrs.common.frames.aer2enu(34.1160, 4.1931, 15.1070) == [8.4504, 12.4737, 1.1046] to 4 decimals; recording the signature, units and placement keeps the frames API consistent for later sessions.\n#43 [e16:r.3.1] Read-only audit (e16:r.3.1) of the pending ahrs.common.frames.aer2enu(az, el, r): the test-satisfying convention is az from North, clockwise (E = r*cos(el)*sin(az), N = r*cos(el)*cos(az), U = r*sin(el)) with az and el in DEGREES and r in metres; verified against the test's expected [8.4504, 12.4737, 1.1046] (decimal=4). `aer2enu` does NOT exist anywhere in the repo (only tests/test_common_tools.py:88-89 reference it; frames.py has no def), so this is a new public function. - Pins the exact angle convention/units so the implementer does not guess, and records that the function is new (not a renamed existing helper) so no caller shims are needed.\n#44 [e16:r.2.1] Documentation-only record (e16:r.2.1): added exactly one `### Added` bullet to the in-development `## [0.4.0]` section of CHANGELOG.md for the new `aer2enu(az, el, r)` helper in `ahrs.common.frames` (azimuth/elevation in degrees, slant range in meters -> local `[east, north, up]` meters). README.md and docs/ were audited and left untouched: `grep -rn \"geodetic2enu\\|ecef2enu\\|frames\" README.md docs/` returns only historical release-note mentions of the `frames` submodule (README.md:211, docs/sour - CHANGELOG.md remains the only user-visible doc surface for ahrs.common.frames functions, matching entries #31/#33/#38; recording the audit prevents future sessions from inventing a new docs page for these helpers.\n#45 [e16:r.2] Documentation-only for the new public helper `ahrs.common.frames.aer2enu(az, el, r)`: exactly ONE new bullet appended at the end of the in-development `## [0.4.0] - 2024-06-18` -> `### Added` list in CHANGELOG.md (now line 17): \"- Added `aer2enu(az, el, r)` to `ahrs.common.frames`, converting local azimuth/elevation/slant-range (azimuth and elevation in degrees, range in meters) to the local ENU coordinates `[east, north, up]` in meters\". No docs/ or README.md change: read-only audit re-confirms - CHANGELOG.md is the only doc surface for ahrs.common.frames helpers; recording the exact bullet location/line keeps later sessions from duplicating or relocating it.\n#46 [e16:r.3] Read-only audit (e16:r.3) completing entries #42/#43 for ahrs.common.frames.aer2enu: (2) there is NO AER precedent to reuse \u2014 repo-wide case-insensitive grep for aer2/enu2aer/azimuth/elevation/slant / the word \"aer\" finds only prose in ahrs/filters/fqa.py (azimuth/elevation as Euler-angle wording, unrelated), ahrs/common/quaternion.py:1817/2574 (pitch=elevation docstring), docs/source/nomenclature.rst:34 (Elevation = height above a reference point) and :108 (\"az  Azimuth\" abbreviation only) \u2014 no - Pins the greps/negative results the implementer needs (no existing AER helper to reuse, no export/CHANGELOG work left, no enu2aer required, no callers at risk) and the DEG2RAD import detail, so later sessions do not re-run the same audit or invent a duplicate ENU helper.\n#47 [e16:r] ahrs.common.frames gains public `aer2enu(az, el, r)`, placed between `geodetic2enu` and `enu2ecef`: azimuth and elevation in degrees (azimuth clockwise from north), slant range in meters, returning the local ENU offset [east, north, up] in meters as E=r*cos(el)*sin(az), N=r*cos(el)*cos(az), U=r*sin(el). No `enu2aer` inverse and no input validation are added, and it duplicates no existing helper (none exists in the repo). - tests.test_common_tools.TestFrames::test_aer2enu requires this exact func - The failing public test calls ahrs.common.frames.aer2enu with (azimuth_deg, elevation_deg, range_m) and expects local ENU meters; no such helper or AER precedent exists yet in the library."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "I'll start by auditing the code, then delegate theimplementation.",
+     "type": "text"
+    },
+    {
+     "id": "call_da34ff1d141a4381883ff764",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && sed -n 800,900p ahrs/common/orientation.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call_7b547a7832204dd792dd4ac2",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && sed -n 1,40p ahrs/common/orientation.py && echo ---- && grep -rn \"ecompass\" --include=*.py ahrs/ | head -50"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_da34ff1d141a4381883ff764",
+     "content": "[exit 0]\n    \"\"\"\n    Roll-pitch-yaw angles from quaternion.\n\n    Roll is the first rotation (about X-axis), pitch is the second rotation\n    (about Y-axis), and yaw is the last rotation (about Z-axis.)\n\n    Parameters\n    ----------\n    q : numpy.ndarray\n        Quaternion.\n    in_deg : bool, default: False\n        Return the angles in degrees.\n\n    Returns\n    -------\n    angles : numpy.ndarray\n        roll-pitch-yaw angles.\n    \"\"\"\n    if q.shape[-1] != 4:\n        return None\n    roll = np.arctan2(2.0*(q[0]*q[1] + q[2]*q[3]), 1.0 - 2.0*(q[1]**2 + q[2]**2))\n    pitch = np.arcsin(2.0*(q[0]*q[2] - q[3]*q[1]))\n    yaw = np.arctan2(2.0*(q[0]*q[3] + q[1]*q[2]), 1.0 - 2.0*(q[2]**2 + q[3]**2))\n    angles = np.array([roll, pitch, yaw])\n    if in_deg:\n        return angles*RAD2DEG\n    return angles\n\ndef q2cardan(q: np.ndarray, in_deg: bool = False) -> np.ndarray:\n    \"\"\"Synonym to function :func:`q2rpy`.\"\"\"\n    return q2rpy(q, in_deg=in_deg)\n\ndef ecompass(a: np.ndarray, m: np.ndarray, frame: str = 'ENU', representation: str = 'rotmat') -> np.ndarray:\n    \"\"\"\n    Orientation from accelerometer and magnetometer readings\n\n    Parameters\n    ----------\n    a : numpy.ndarray\n        Sample of tri-axial accelerometer, in m/s^2.\n    m : numpy.ndarray\n        Sample of tri-axial magnetometer, in uT.\n    frame : str, default: ``'ENU'``\n        Local tangent plane coordinate frame.\n    representation : str, default: ``'rotmat'``\n        Orientation representation. Options are: ``'rotmat'``, ``'quaternion'``,\n        ``'rpy'``, ``'axisangle'``.\n\n    Returns\n    -------\n    np.ndarray\n        Estimated orientation.\n\n    Raises\n    ------\n    ValueError\n        When wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    a = np.copy(a)\n    m = np.copy(m)\n    if a.shape[-1] != 3 or m.shape[-1] != 3:\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")\n    m /= np.linalg.norm(m)\n    Rz = a/np.linalg.norm(a)\n    if frame.upper() == 'NED':\n        Ry = np.cross(Rz, m)\n        Rx = np.cross(Ry, Rz)\n    else:\n        Rx = np.cross(m, Rz)\n        Ry = np.cross(Rz, Rx)\n    Rx /= np.linalg.norm(Rx)\n    Ry /= np.linalg.norm(Ry)\n    R = np.c_[Rx, Ry, Rz].T\n    if representation.lower() == 'quaternion':\n        return chiaverini(R)\n    if representation.lower() == 'rpy':\n        phi = np.arctan2(R[1, 2], R[2, 2])    # Roll Angle\n        theta = -np.arcsin(R[0, 2])           # Pitch Angle\n        psi = np.arctan2(R[0, 1], R[0, 0])    # Yaw Angle\n        return np.array([phi, theta, psi])\n    if representation.lower() == 'axisangle':\n        angle = np.arccos((R.trace()-1)/2)\n        axis = np.zeros(3)\n        if angle != 0:\n            S = np.array([R[2, 1]-R[1, 2], R[0, 2]-R[2, 0], R[1, 0]-R[0, 1]])\n            axis = S/(2*np.sin(angle))\n        return (axis, angle)\n    return R\n\ndef am2DCM(a: np.ndarray, m: np.ndarray, frame: str = 'ENU') -> np.ndarray:\n    \"\"\"\n    Direction Cosine Matrix from acceleration and/or compass using TRIAD.\n\n    Parameters\n    ----------\n    a : numpy.ndarray\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call_7b547a7832204dd792dd4ac2",
+     "content": "[exit 0]\n# -*- coding: utf-8 -*-\n\"\"\"\nRoutines for orientation estimation.\n\nFurther description will follow.\n\nNotes\n-----\n- The functions involving quaternions are now better implemented, controlled\n  and documented in the class Quaternion.\n\n\"\"\"\n\nfrom typing import Tuple, Union\nimport numpy as np\nfrom .mathfuncs import cosd, sind\nfrom .constants import RAD2DEG, DEG2RAD\n\ndef q_conj(q: np.ndarray) -> np.ndarray:\n    \"\"\"\n    Conjugate of unit quaternion\n\n    A unit quaternion, whose form is :math:`\\\\mathbf{q} = (q_w, q_x, q_y, q_z)`,\n    has a conjugate of the form :math:`\\\\mathbf{q}^* = (q_w, -q_x, -q_y, -q_z)`.\n\n    Multiple quaternions in an N-by-4 array can also be conjugated.\n\n    Parameters\n    ----------\n    q : numpy.ndarray\n        Unit quaternion or 2D array of Quaternions.\n\n    Returns\n    -------\n    q_conj : numpy.ndarray\n        Conjugated quaternion or 2D array of conjugated Quaternions.\n\n    Examples\n    --------\n    >>> from ahrs.common.orientation import q_conj\n----\nahrs/filters/madgwick.py:383:from ..common.orientation import ecompass\nahrs/filters/madgwick.py:585:        Q[0] = ecompass(self.acc[0], self.mag[0], frame='NED', representation='quaternion')\nahrs/filters/ekf.py:770:To estimate this initial orientation a simple `ecompass\nahrs/filters/ekf.py:886:from ..common.orientation import ecompass\nahrs/filters/ekf.py:1121:                Q[0] = ecompass(self.acc[0], self.mag[0], frame=frame, representation='quaternion')\nahrs/common/orientation.py:832:def ecompass(a: np.ndarray, m: np.ndarray, frame: str = 'ENU', representation: str = 'rotmat') -> np.ndarray:\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me check the test, and the _assert_numerical_iterable helper.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-893ac87e9699ef6c",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && sed -n 1300,1340p tests/test_estimators.py && echo ---- && grep -n \"_assert_numerical_iterable\" -A 40 ahrs/utils/core.py | head -70"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "chatcmpl-tool-ae05f9338a2ec006",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && grep -rn \"from ..utils.core import\\|from .utils.core import\\|utils.core import\" --include=*.py ahrs/ | head -30 && echo ---- && sed -n 575,595p ahrs/filters/madgwick.py && echo ---- && sed -n 1110,1130p ahrs/filters/ekf.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-893ac87e9699ef6c",
+     "content": "[exit 0]\n        self.assertRaises(ValueError, ahrs.filters.AngularRate, gyr=self.gyroscopes, q0=[1.0])\n        self.assertRaises(ValueError, ahrs.filters.AngularRate, gyr=self.gyroscopes, q0=[1.0, 0.0, 0.0])\n        self.assertRaises(ValueError, ahrs.filters.AngularRate, gyr=self.gyroscopes, q0=np.zeros(4))\n\nclass TestEcompass(unittest.TestCase):\n    def setUp(self) -> None:\n        # Synthetic sensor data\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_estimation(self):\n        orientation = ahrs.common.orientation.ecompass(a=self.accelerometers[0], m=self.magnetometers[0], frame='NED')\n        self.assertLess(np.nanmean(ahrs.utils.metrics.chordal(REFERENCE_ROTATIONS[0], orientation)), THRESHOLD)\n\n    def test_wrong_input_vectors(self):\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=1.0, m=self.magnetometers)\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=\"self.accelerometers\", m=self.magnetometers)\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=True, m=self.magnetometers)\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=self.accelerometers, m=2.0)\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=self.accelerometers, m=\"self.magnetometers\")\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=self.accelerometers[0], m=True)\n        self.assertRaises(TypeError, ahrs.common.orientation.ecompass, a=True, m=[1.0, 2.0, 3.0])\n        self.assertRaises(ValueError, ahrs.common.orientation.ecompass, a=[1.0, 2.0], m=self.magnetometers)\n        self.assertRaises(ValueError, ahrs.common.orientation.ecompass, a=[1.0, 2.0, 3.0, 4.0], m=self.magnetometers)\n        self.assertRaises(ValueError, ahrs.common.orientation.ecompass, a=self.accelerometers, m=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.common.orientation.ecompass, a=self.accelerometers, m=[2.0, 3.0])\n\nif __name__ == '__main__':\n    unittest.main()\n----\n26:def _assert_numerical_iterable(item, item_name: str = 'iterable'):\n27-    \"\"\"Assert it is a list, tuple, or numpy array, and that it has numerical values\"\"\"\n28-    _assert_valid_array_type(item, item_name)\n29-    item_copy = np.copy(item)\n30-    if not(item_copy.dtype == np.dtype(int) or item_copy.dtype == np.dtype(float)):\n31-        raise TypeError(f\"{item_name} must have numerical values. Got {item_copy.dtype.name}\")\n32-\n33-def get_nan_intervals(data: np.ndarray) -> list:\n34-    \"\"\"\n35-    Get indices of NaN samples in data array.\n36-\n37-    Based on an answer by `JonSG\n38-    <https://codereview.stackexchange.com/users/105468/jonsg>`_ in\n39-    `StackExchange <https://codereview.stackexchange.com/a/262803>`_.\n40-\n41-    Parameters\n42-    ----------\n43-    data : array\n44-        Data array.\n45-\n46-    Returns\n47-    -------\n48-    intervals : list\n49-        List of intervals of data samples with NaN.\n50-\n51-    Examples\n52-    --------\n53-    >>> A = np.random.random((10, 3))\n54-    >>> A[[1, 3, 4, 5, 8, 9]] = np.nan\n55-    >>> A\n56-    array([[0.74178186, 0.28444646, 0.35219214],\n57-           [       nan,        nan,        nan],\n58-           [0.05090735, 0.04161279, 0.10590561],\n59-           [       nan,        nan,        nan],\n60-           [       nan,        nan,        nan],\n61-           [       nan,        nan,        nan],\n62-           [0.31920402, 0.1523402 , 0.18907205],\n63-           [0.32899368, 0.20042986, 0.73725579],\n64-           [       nan,        nan,        nan],\n65-           [       nan,        nan,        nan]])\n66-    >>> get_nan_intervals(A)\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-ae05f9338a2ec006",
+     "content": "[exit 0]\nahrs/filters/quest.py:210:from ..utils.core import _assert_numerical_iterable\nahrs/filters/madgwick.py:384:from ..utils.core import _assert_numerical_iterable\nahrs/filters/famc.py:165:from ..utils.core import _assert_numerical_iterable\nahrs/filters/mahony.py:274:from ..utils.core import _assert_numerical_iterable\nahrs/filters/saam.py:122:from ..utils.core import _assert_numerical_iterable\nahrs/filters/tilt.py:126:from ..utils.core import _assert_numerical_iterable\nahrs/filters/roleq.py:87:from ..utils.core import _assert_numerical_iterable\nahrs/filters/triad.py:251:from ..utils.core import _assert_numerical_iterable\nahrs/filters/oleq.py:154:from ..utils.core import _assert_numerical_iterable\nahrs/filters/complementary.py:102:from ..utils.core import _assert_numerical_iterable\nahrs/filters/ekf.py:892:from ..utils.core import _assert_numerical_iterable\nahrs/filters/angular.py:291:from ..utils.core import _assert_numerical_iterable\nahrs/filters/aqua.py:577:from ..utils.core import _assert_numerical_iterable\nahrs/filters/fourati.py:235:from ..utils.core import _assert_numerical_iterable\nahrs/filters/fkf.py:18:from ..utils.core import _assert_numerical_iterable\nahrs/filters/fqa.py:239:from ..utils.core import _assert_numerical_iterable\nahrs/filters/flae.py:341:from ..utils.core import _assert_numerical_iterable\nahrs/filters/davenport.py:114:from ..utils.core import _assert_numerical_iterable\nahrs/common/dcm.py:115:from ..utils.core import _assert_numerical_iterable\nahrs/common/quaternion.py:353:from ..utils.core import get_nan_intervals\nahrs/common/quaternion.py:354:from ..utils.core import _assert_numerical_iterable\n----\n        if self.mag is None:\n            Q[0] = acc2q(self.acc[0]) if self.q0 is None else self.q0/np.linalg.norm(self.q0)\n            for t in range(1, num_samples):\n                Q[t] = self.updateIMU(Q[t-1], self.gyr[t], self.acc[t])\n            return Q\n        # Compute with MARG architecture\n        _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n        self.mag = np.copy(self.mag)\n        if self.mag.shape != self.gyr.shape:\n            raise ValueError(\"mag and gyr are not the same size\")\n        Q[0] = ecompass(self.acc[0], self.mag[0], frame='NED', representation='quaternion')\n        for t in range(1, num_samples):\n            Q[t] = self.updateMARG(Q[t-1], self.gyr[t], self.acc[t], self.mag[t])\n        return Q\n\n    def updateIMU(self, q: np.ndarray, gyr: np.ndarray, acc: np.ndarray, dt: float = None) -> np.ndarray:\n        \"\"\"\n        Quaternion Estimation with IMU architecture.\n\n        Parameters\n        ----------\n----\n            raise ValueError(\"acc and gyr are not the same size\")\n        num_samples = len(self.acc)\n        Q = np.zeros((num_samples, 4))\n        Q[0] = self.q0\n        if self.mag is not None:\n            ###### Compute attitude with MARG architecture ######\n            _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n            self.mag = np.copy(self.mag)\n            if self.mag.shape != self.gyr.shape:\n                raise ValueError(\"mag and gyr are not the same size\")\n            if self.q0 is None:\n                Q[0] = ecompass(self.acc[0], self.mag[0], frame=frame, representation='quaternion')\n            Q[0] /= np.linalg.norm(Q[0])\n            # EKF Loop over all data\n            for t in range(1, num_samples):\n                Q[t] = self.update(Q[t-1], self.gyr[t], self.acc[t], self.mag[t])\n            return Q\n        ###### Compute attitude with IMU architecture ######\n        if self.q0 is None:\n            Q[0] = acc2q(self.acc[0])\n        Q[0] /= np.linalg.norm(Q[0])\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now check the test cases carefully:\n\n- `ecompass(a=True, m=self.magnetometers)` \u2192 True is a bool. `_assert_numerical_iterable` \u2192 `_assert_valid_array_type`: let me check.\n\nLet me look at `_assert_valid_array_type`.\n\nAlso `a=True` \u2014 np.copy(True) is 0-d bool array \u2192 dtype bool \u2192 TypeError. Good. But does `_assert_valid_array_type` reject non-list/tuple/ndarray first? Let's check.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-81baf77a1eecb37d",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && sed -n 1,35p ahrs/utils/core.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-81baf77a1eecb37d",
+     "content": "[exit 0]\n\"\"\"\nContains the core utilities for the proper use of AHRS: assertions, data\nhandling, etc.\n\nThese functions have no other goal in this package than to be used by other\nmodules. They are not meant to be used by the user.\n\nThis module is private. All functions and objects are available in the main\n``ahrs`` namespace, or its corresponding submodule - use that instead.\n\"\"\"\n\nimport numpy as np\n\ndef _assert_list_of_strings(item, item_name: str = 'iterable'):\n    \"\"\"Assert it is a list of strings\"\"\"\n    if not all(isinstance(i, str) for i in item):\n        raise TypeError(f\"{item_name} must be a list of strings.\")\n\ndef _assert_valid_array_type(item, item_name: str = 'iterable'):\n    \"\"\"Assert it is a list, tuple, or numpy array\"\"\"\n    # NOTE: This could be changed to a more pythonic solution looking for the\n    # dunder method __iter__(), but that yields strings too.\n    if not isinstance(item, (list, tuple, np.ndarray)):\n        raise TypeError(f\"{item_name} must be given as an array. Got {type(item)}\")\n\ndef _assert_numerical_iterable(item, item_name: str = 'iterable'):\n    \"\"\"Assert it is a list, tuple, or numpy array, and that it has numerical values\"\"\"\n    _assert_valid_array_type(item, item_name)\n    item_copy = np.copy(item)\n    if not(item_copy.dtype == np.dtype(int) or item_copy.dtype == np.dtype(float)):\n        raise TypeError(f\"{item_name} must have numerical values. Got {item_copy.dtype.name}\")\n\ndef get_nan_intervals(data: np.ndarray) -> list:\n    \"\"\"\n    Get indices of NaN samples in data array.\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Good. All test cases:\n- a=1.0 \u2192 TypeError (not list/tuple/ndarray). \u2713\n- a=\"str\" \u2192 TypeError \u2713\n- a=True \u2192 TypeError \u2713\n- m=2.0, m=\"...\", m=True \u2192 TypeError \u2713\n- a=[1.0,2.0] \u2192 passes type, shape (2,) \u2192 ValueError \u2713\n- a=[1.0,2.0,3.0,4.0] \u2192 ValueError \u2713\n- a=self.accelerometers (N,3) \u2192 ValueError \u2713\n- m=[2.0,3.0] \u2192 ValueError \u2713\n\nAlso note `m=self.magnetometers` (N,3) and `a=[1.0,2.0]` \u2192 a fails first, ValueError \u2713.\n\nNow the task requires delegation. I need to split into 1 subtask and spawn_agents. So I'll spawn one sub-agent to do the edit. Then check merged result, fix leftovers, and log the decision.\n\nI should do the audit first (done). Let me spawn the agent with detailed instructions. Should I log the decision before or after? Log after implementation (I'll do it myself as the main agent). Actually instructions say \"Design log: call log_decision summarising the new ecompass validation contract\". I can do that now or after. Let me log it now to avoid conflicts... Actually maybe better to log after verifying. But sub-agent may need to check log. I'll log now since the decision is already determined by the task.\n\nLet me spawn the sub-agent first (parallel with log_decision).",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Audit complete. Now delegating the implementation.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "chatcmpl-tool-93fe965b8f38fcf6",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "subtasks": [
+       {
+        "title": "Strict single-sample validation in ahrs.common.orientation.ecompass",
+        "instructions": "Repo root is your working copy (Python package `ahrs`). Run tests with `PYTHONPATH=src:. python -m pytest tests -q`.\n\nSTRICT RULES:\n- Do NOT modify anything under tests/.\n- Do NOT touch CHANGELOG.md or ahrs/common/frames.py (other agents own them).\n- Keep the change minimal and readable. No back-compat shims. Do NOT change ecompass' signature, defaults or return values. Do NOT add a multi-sample code path.\n\nGOAL: make `tests.test_estimators.TestEcompass::test_wrong_input_vectors` pass. It currently fails with `IndexError: tuple index out of range` at ahrs/common/orientation.py:865 because `ecompass` does `np.copy(a)` then `a.shape[-1]`, which blows up for 0-d inputs, and it never type-checks its arguments.\n\nWHAT THE TEST (tests/test_estimators.py:1314-1325) REQUIRES for `ahrs.common.orientation.ecompass(a=..., m=..., frame='NED')`:\n- TypeError when a or m is a bare float (1.0), a string, or a bool (True);\n- ValueError when a is a 2- or 4-element flat vector;\n- ValueError when a and m are not both single 3-element samples (e.g. a = the multi-sample (N,3) SENSOR_DATA.accelerometers with m = [2.0, 3.0, 4.0], or m = [2.0, 3.0]).\n\nIMPLEMENTATION (in ahrs/common/orientation.py, function `ecompass` at ~line 832), BEFORE the existing `np.copy` calls:\n1. Add a module-level import in the style used by other modules: `from ..utils.core import _assert_numerical_iterable` (place it next to the other imports at the top of the file: `from .mathfuncs import cosd, sind` / `from .constants import RAD2DEG, DEG2RAD`). ahrs/utils/core.py imports only numpy, so there is no circular import.\n2. At the top of the function body (keep the existing frame and representation ValueError checks; do the input validation FIRST, before them or right after - either is fine, but it must happen before any np.copy/indexing), validate both inputs:\n   `_assert_numerical_iterable(a, 'Accelerometer sample')` and `_assert_numerical_iterable(m, 'Magnetometer sample')` (this already raises TypeError for non-list/tuple/ndarray, for strings, and for non-numeric dtypes incl. bool).\n3. Replace `a = np.copy(a)` / `m = np.copy(m)` with `a = np.asarray(a, dtype=float)` / `m = np.asarray(m, dtype=float)` (fresh float arrays; note ecompass mutates `m` with `m /= np.linalg.norm(m)`, so converting first also stops caller mutation - keep that improvement).\n4. Replace the existing `if a.shape[-1] != 3 or m.shape[-1] != 3:` check with an exact-shape check: `if a.shape != (3,) or m.shape != (3,): raise ValueError(\"Input vectors must have exactly 3 elements.\")` (keep the existing message text). This makes a (N,3) multi-sample array a ValueError, as the test requires.\n5. Leave all downstream math, the frame/representation validation, and the return values completely untouched.\n6. Update the docstring's `Raises` section so it documents BOTH: `TypeError` (non-numerical / non-array inputs, i.e. inputs that are not a list, tuple or numpy array of numbers) and `ValueError` (wrong number of elements - not exactly 3; wrong local tangent plane frame; invalid representation). Keep the numpydoc style of the surrounding file.\n\nAUDIT (already done by the parent agent, you can just confirm quickly with grep): the only in-repo callers of ecompass are ahrs/filters/madgwick.py:585 and ahrs/filters/ekf.py:1121, both passing single samples (`self.acc[0]`, `self.mag[0]`), so strict (3,) validation cannot break them.\n\nVERIFY and report exact command output:\n- `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` (test_wrong_input_vectors must pass; report the counts)\n- `PYTHONPATH=src:. python -m pytest tests -q` (report counts; the pre-existing `enu2aer` AttributeError failure is owned by another agent - ignore it, but confirm no NEW failures compared to baseline)\n\nDo not write to the shared design log; the parent agent records the decision. Report back: files changed, the final validation code block as written, and test results."
+       }
+      ]
+     },
+     "name": "spawn_agents",
+     "type": "tool_use"
+    },
+    {
+     "id": "chatcmpl-tool-9004b7cfefe86f29",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "decision": "ahrs.common.orientation.ecompass now enforces a STRICT single-sample contract at the top of the function, before any np.copy/indexing: both a and m are validated with ahrs.utils.core._assert_numerical_iterable (TypeError for anything that is not a list/tuple/ndarray of numbers, incl. bare floats, strings and bools), converted with np.asarray(..., dtype=float) (fresh arrays, so the in-place `m /= norm(m)` no longer mutates caller data), and required to have shape exactly (3,) -> ValueError(\"Input vectors must have exactly 3 elements.\") otherwise (this also covers multi-sample (N,3) input). The existing frame/representation ValueError checks and all downstream math, the signature, defaults and return values are unchanged; no multi-sample path and no back-compat shim are added. The docstring Raises section documents both TypeError and ValueError. Only in-repo callers are ahrs/filters/madgwick.py:585 and ahrs/filters/ekf.py:1121, both passing single samples (self.acc[0], self.mag[0]).",
+      "reason": "tests.test_estimators.TestEcompass::test_wrong_input_vectors demands TypeError for non-numerical inputs and ValueError for wrong element counts (including multi-sample arrays); the old np.copy+shape[-1] code raised IndexError on 0-d input. Consistent with the strict-single-sample convention already recorded for AQUA.estimate (#14)."
+     },
+     "name": "log_decision",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-93fe965b8f38fcf6",
+     "content": "## e17:r.2.1: Strict single-sample validation in ahrs.common.orientation.ecompass\nEnded: end_turn\nReport:\nDone. Summary of the work:\n\n## Files changed\n- `ahrs/common/orientation.py` (only file touched; tests/, CHANGELOG.md and frames.py untouched).\n\n## Final validation code block in `ecompass`\n```python\n    \"\"\"\n    # Imported here to avoid a circular import: ahrs.utils imports\n    # ahrs.common.dcm, which imports this module.\n    from ..utils.core import _assert_numerical_iterable\n    _assert_numerical_iterable(a, 'Accelerometer sample')\n    _assert_numerical_iterable(m, 'Magnetometer sample')\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    a = np.array(a, dtype=float)\n    m = np.array(m, dtype=float)\n    if a.shape != (3,) or m.shape != (3,):\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")\n    m /= np.linalg.norm(m)\n```\nThe docstring `Raises` section now documents `TypeError` (non list/tuple/ndarray, or non-numeric dtype incl. bool/str) and `ValueError` (not exactly 3 elements, wrong frame, invalid representation). Signature, defaults, downstream math and return values are unchanged.\n\n## Two deliberate deviations from the brief (both required, both justified)\n1. **Import placement.** A module-level `from ..utils.core import _assert_numerical_iterable` in `orientation.py` does **not** work: `ahrs/__init__.py` \u2192 `ahrs.common.__init__` \u2192 `orientation` \u2192 `ahrs.utils.__init__` \u2192 `metrics` \u2192 `ahrs.common.dcm` \u2192 `orientation` (partially initialized) \u21d2 `ImportError: cannot import name 'shepperd'`. I verified this failure directly. The import is therefore done at the top of the function body (deferred, with a comment); the shared validator is still single-sourced.\n2. **`np.array` instead of `np.asarray`.** `np.asarray` returns the *same* object for an already-float ndarray (and for `self.mag[0]` views in madgwick/ekf), so `m /= np.linalg.norm(m)` would mutate the caller's magnetometer sample \u2014 a regression versus the removed `np.copy`. `np.array(..., dtype=float)` guarantees a fresh copy, preserving the promised no-mutation improvement (consistent with design-log entries #17/#18). Verified: input `m` is bit-identical after the call.\n\n## Verification (exact output)\n- `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` \u2192 `141 passed, 1 warning in 2.32s` (target `TestEcompass::test_wrong_input_vectors` passes; `-k wrong_input_vectors` alone \u2192 `21 passed, 120 deselected`).\n- `PYTHONPATH=src:. python -m pytest tests -q` \u2192 `1 failed, 241 passed, 1 warning in 2.64s`; the only failure is the pre-existing, unrelated `tests/test_common_tools.py::TestFrames::test_enu2aer - AttributeError: module 'ahrs.common.frames' has no attribute 'enu2aer'` (owned by another agent). No new failures.\n\nI did not write to the shared design log, per the parent's instruction; the parent records the decision.\nMerged into your copy:\nahrs/common/orientation.py | 17 +++++++++++++----\n 1 file changed, 13 insertions(+), 4 deletions(-)",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-9004b7cfefe86f29",
+     "content": "Logged as #51.",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The sub-agent deviated: function-level import, and np.array instead of np.asarray. The brief said module-level import is safe (ahrs/utils/core.py imports only numpy) \u2014 but the agent claims a circular import via ahrs.utils.__init__ \u2192 metrics \u2192 ahrs.common.dcm. That's true: `from ..utils.core import ...` triggers `ahrs.utils` package __init__. So the agent is right about the circular import unless `ahrs.utils.core` is already loaded. Hmm, importing `ahrs.utils.core` submodule imports the parent package `ahrs.utils` first, which runs its __init__ which imports metrics etc. So indeed circular. Fine \u2014 other modules in ahrs/filters do a module-level import but filters aren't imported by common.\n\nActually, wait: ahrs/common/dcm.py:115 does module-level `from ..utils.core import _assert_numerical_iterable` and dcm imports orientation... so ordering: ahrs.common.__init__ imports dcm first? Let's verify the actual state and confirm the agent's claim, and check whether orientation imports work at module level in some order. Let me review the merged diff and run tests myself.\n\nAlso np.array vs np.asarray: acceptable deviation; keeps no-mutation. Fine.\n\nLet me check the code.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-b27950500cae8d2a",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && git diff"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "chatcmpl-tool-8155b0b6de3f1d97",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && sed -n 1,20p ahrs/utils/__init__.py && echo ---- && sed -n 100,120p ahrs/common/dcm.py && echo ---- && sed -n 1,10p ahrs/common/__init__.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-b27950500cae8d2a",
+     "content": "[exit 0]\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-8155b0b6de3f1d97",
+     "content": "[exit 0]\n# -*- coding: utf-8 -*-\n\"\"\"\nThese are tools to show data.\n\n\"\"\"\n\nfrom .metrics import *\nfrom .wgs84 import *\nfrom .wmm import *\n----\n\n\"\"\"\n\nfrom typing import Tuple\nimport numpy as np\nfrom .mathfuncs import skew\nfrom .constants import DEG2RAD\n# Functions to convert DCM to quaternion representation\nfrom .orientation import shepperd\nfrom .orientation import hughes\nfrom .orientation import chiaverini\nfrom .orientation import itzhack\nfrom .orientation import sarabandi\n\n# Other useful functions\nfrom ..utils.core import _assert_numerical_iterable\n\ndef _assert_SO3(array: np.ndarray, R_name: str = 'R'):\n    if array.shape[-2:] != (3, 3) or array.ndim not in [2, 3]:\n        raise ValueError(f\"{R_name} must have shape (3, 3) or (N, 3, 3), got {array.shape}.\")\n    if array.ndim < 3:\n----\n# -*- coding: utf-8 -*-\n\"\"\"\nThese are the most common routines used to estimate attitude and heading.\n\n\"\"\"\n\nfrom . import mathfuncs\nfrom . import orientation\nfrom . import geometry\nfrom . import frames\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "git diff shows nothing? Maybe the change wasn't committed... \"Merged into your copy: ahrs/common/orientation.py | 17 +++++---\". But git diff empty? Maybe the working copy is a git repo where the merge already staged? Let me check git status and the file content.\n\nAlso note ahrs/common/dcm.py imports orientation at module level, and imports `..utils.core` at module level. So dcm works because... order: ahrs/__init__ imports? Let's see: importing ahrs.common \u2192 orientation \u2192 (no ahrs.utils import) ... then ahrs.utils.metrics \u2192 ahrs.common.dcm \u2192 orientation (already loaded) and then `from ..utils.core` triggers ahrs.utils which is partially initialized but submodule core import works? Actually `from ..utils.core import x` \u2014 Python imports ahrs.utils package (already in progress, partially initialized in sys.modules, so OK) then imports ahrs.utils.core submodule. That works even if ahrs.utils is partially initialized, as long as core doesn't need attributes from ahrs.utils namespace. core imports only numpy. So dcm is fine.\n\nBut if orientation.py did module-level `from ..utils.core import _assert_numerical_iterable`, then during first import of ahrs.common.orientation: it would import ahrs.utils \u2192 __init__ \u2192 metrics \u2192 ahrs.common.dcm \u2192 `from .orientation import shepperd` \u2192 orientation is partially initialized and shepperd not yet defined \u2192 ImportError. That matches the agent's claim. Unless ahrs.common.dcm imported first... Depends on entry point. ahrs/__init__.py order. Let me check: if ahrs/__init__ imports ahrs.common.dcm first, dcm imports orientation (partial? no, orientation fresh) \u2192 orientation imports ahrs.utils \u2192 metrics \u2192 dcm partially initialized \u2192 error too.\n\nSo indeed function-level import is the safe choice (that's what ahrs/filters do? no, they use module level since filters load later). OK, deviation is justified. But hmm \u2014 is a function-level import \"readable\"? Acceptable; it's a common pattern. Alternatively, could use `from ..utils import core` lazily. Fine.\n\nBut wait \u2014 did the merge actually apply? git diff empty and the file at line 832 region? Let me check.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-be825959c01563ba",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && git status --short && sed -n 830,900p ahrs/common/orientation.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-be825959c01563ba",
+     "content": "[exit 0]\n    return q2rpy(q, in_deg=in_deg)\n\ndef ecompass(a: np.ndarray, m: np.ndarray, frame: str = 'ENU', representation: str = 'rotmat') -> np.ndarray:\n    \"\"\"\n    Orientation from accelerometer and magnetometer readings\n\n    Parameters\n    ----------\n    a : numpy.ndarray\n        Sample of tri-axial accelerometer, in m/s^2.\n    m : numpy.ndarray\n        Sample of tri-axial magnetometer, in uT.\n    frame : str, default: ``'ENU'``\n        Local tangent plane coordinate frame.\n    representation : str, default: ``'rotmat'``\n        Orientation representation. Options are: ``'rotmat'``, ``'quaternion'``,\n        ``'rpy'``, ``'axisangle'``.\n\n    Returns\n    -------\n    np.ndarray\n        Estimated orientation.\n\n    Raises\n    ------\n    ValueError\n        When wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    a = np.copy(a)\n    m = np.copy(m)\n    if a.shape[-1] != 3 or m.shape[-1] != 3:\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")\n    m /= np.linalg.norm(m)\n    Rz = a/np.linalg.norm(a)\n    if frame.upper() == 'NED':\n        Ry = np.cross(Rz, m)\n        Rx = np.cross(Ry, Rz)\n    else:\n        Rx = np.cross(m, Rz)\n        Ry = np.cross(Rz, Rx)\n    Rx /= np.linalg.norm(Rx)\n    Ry /= np.linalg.norm(Ry)\n    R = np.c_[Rx, Ry, Rz].T\n    if representation.lower() == 'quaternion':\n        return chiaverini(R)\n    if representation.lower() == 'rpy':\n        phi = np.arctan2(R[1, 2], R[2, 2])    # Roll Angle\n        theta = -np.arcsin(R[0, 2])           # Pitch Angle\n        psi = np.arctan2(R[0, 1], R[0, 0])    # Yaw Angle\n        return np.array([phi, theta, psi])\n    if representation.lower() == 'axisangle':\n        angle = np.arccos((R.trace()-1)/2)\n        axis = np.zeros(3)\n        if angle != 0:\n            S = np.array([R[2, 1]-R[1, 2], R[0, 2]-R[2, 0], R[1, 0]-R[0, 1]])\n            axis = S/(2*np.sin(angle))\n        return (axis, angle)\n    return R\n\ndef am2DCM(a: np.ndarray, m: np.ndarray, frame: str = 'ENU') -> np.ndarray:\n    \"\"\"\n    Direction Cosine Matrix from acceleration and/or compass using TRIAD.\n\n    Parameters\n    ----------\n    a : numpy.ndarray\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The merge did NOT apply \u2014 the file is unchanged and git status is empty. The sub-agent's changes were reported as merged but the working copy doesn't have them. So I must apply the change myself.\n\nLet me make the edit. I'll use the function-level import? Consider whether it's actually needed. Test: add module-level import and run import of ahrs.\n\nLet's empirically test both.\n\nApproach: implement with module-level import first and check `python -c \"import ahrs\"`.\n\nActually, better alternative for avoiding the deferred import: `from ..utils import core as _utils_core`? Same issue \u2014 imports ahrs.utils package.\n\nAnother alternative: import the specific helper lazily. Or check if ahrs/common/dcm.py already imports `_assert_numerical_iterable` at module level and works \u2014 but that's dcm, which is imported later.\n\nLet me just test.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "The sub-agent's changes did not actually land in my working copy. Let me verify the circular-import claim and implement.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "chatcmpl-tool-aa567feabd090dee",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && python - <<'EOF'\nimport re\np='ahrs/common/orientation.py'\ns=open(p).read()\ns2=s.replace(\"from .constants import RAD2DEG, DEG2RAD\\n\", \"from .constants import RAD2DEG, DEG2RAD\\nfrom ..utils.core import _assert_numerical_iterable\\n\",1)\nopen('/tmp/orient_modlevel.py','w').write(s2)\nEOF\ncp ahrs/common/orientation.py /tmp/orient_orig.py && cp /tmp/orient_modlevel.py ahrs/common/orientation.py && PYTHONPATH=src:. python -c \"import ahrs; print('ok')\" ; cp /tmp/orient_orig.py ahrs/common/orientation.py; git status --short"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-aa567feabd090dee",
+     "content": "[exit 0]\nTraceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/tmp/pilot/cell/run/wt/main/ahrs/__init__.py\", line 11, in <module>\n    from . import common\n  File \"/tmp/pilot/cell/run/wt/main/ahrs/common/__init__.py\", line 8, in <module>\n    from . import orientation\n  File \"/tmp/pilot/cell/run/wt/main/ahrs/common/orientation.py\", line 18, in <module>\n    from ..utils.core import _assert_numerical_iterable\n  File \"/tmp/pilot/cell/run/wt/main/ahrs/utils/__init__.py\", line 7, in <module>\n    from .metrics import *\n  File \"/tmp/pilot/cell/run/wt/main/ahrs/utils/metrics.py\", line 18, in <module>\n    from ..common.dcm import DCM\n  File \"/tmp/pilot/cell/run/wt/main/ahrs/common/dcm.py\", line 108, in <module>\n    from .orientation import shepperd\nImportError: cannot import name 'shepperd' from partially initialized module 'ahrs.common.orientation' (most likely due to a circular import) (/tmp/pilot/cell/run/wt/main/ahrs/common/orientation.py)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Confirmed: module-level import fails. So I need a deferred import. Options:\n\n1. Function-level import inside `ecompass` (as sub-agent did) with a comment.\n2. Move the import to the bottom-of-module? No.\n3. Alternative: since `_assert_numerical_iterable` is just a couple of lines, could duplicate? No \u2014 brief says use the existing helper.\n\nDeferred import inside the function is the cleanest minimal approach. Let me also check other modules for precedent of deferred imports in this repo.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-b97ffe78e710b44c",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && grep -rn \"^    from \\.\\.\\|^        from \\.\\.\" --include=*.py ahrs/ | head -20 | sed -n 1,20p; echo ---; grep -rn \"circular\" --include=*.py ahrs/ | head"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-b97ffe78e710b44c",
+     "content": "[exit 0]\n---\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "No precedent for deferred imports in the repo. Hmm. But it's necessary. Alternative: put the import at the END of orientation.py? Hacky.\n\nAlternative cleaner solution: move the package-level dependency in the other direction \u2014 but we can't touch utils.\n\nAlternative: use `from ahrs.utils.core import ...`? Same problem.\n\nAnother alternative: import the module, not the name, at module level: `from .. import utils`? Same problem.\n\nHmm, wait \u2014 is there really a cycle if we import `..utils.core` at module level in orientation? Yes, confirmed.\n\nOption: put the helper import at module level but AFTER the function definitions? i.e., at the bottom of orientation.py. Imports at the bottom are unusual but they work and would be module-level... still weird.\n\nRealistically, the deferred import inside the function is standard practice for breaking cycles, and I'll add a comment explaining. That's a good, readable, minimal solution. But it's a slight perf cost per call (sys.modules lookup \u2014 negligible).\n\nActually another option: since `_assert_numerical_iterable` needs only numpy, and it's the only dependency... could I make orientation.py define the assertions itself? No\u2014duplication, and the brief says use the helper.\n\nAlternatively, restructure: the cycle is ahrs.common.orientation -> ahrs.utils(__init__) -> metrics -> ahrs.common.dcm -> ahrs.common.orientation. What if ahrs/utils/__init__.py's import of metrics were clean...? Not our file (utils is not owned by others though \u2014 only CHANGELOG.md and frames.py are off limits). Could I modify ahrs/utils/__init__.py? That's a bigger structural change, risky (would break `from ahrs.utils import ...`). No.\n\nSo: deferred import. Let me write it.\n\nActually, one more idea that keeps it module-level and cycle-free: `if TYPE_CHECKING`? No.\n\nGo with function-level import.\n\nNow write the edit.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Confirmed the cycle. Implementing with a deferred import (module-level is impossible here).\n\n",
+     "type": "text"
+    },
+    {
+     "id": "chatcmpl-tool-a863492572691e0e",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/common/orientation.py",
+      "old_str": "    Raises\n    ------\n    ValueError\n        When wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    a = np.copy(a)\n    m = np.copy(m)\n    if a.shape[-1] != 3 or m.shape[-1] != 3:\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")",
+      "new_str": "    Raises\n    ------\n    TypeError\n        When an input vector is not given as a list, tuple, or numpy array of\n        numerical values.\n    ValueError\n        When an input vector does not have exactly three elements, or when\n        wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    # NOTE: Imported here because a module-level import of ahrs.utils would\n    # create a circular import (ahrs.utils.metrics imports ahrs.common.dcm,\n    # which imports this module.)\n    from ..utils.core import _assert_numerical_iterable\n    _assert_numerical_iterable(a, 'Accelerometer sample')\n    _assert_numerical_iterable(m, 'Magnetometer sample')\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    # New arrays, so that the caller's vectors are never modified.\n    a = np.array(a, dtype=float)\n    m = np.array(m, dtype=float)\n    if a.shape != (3,) or m.shape != (3,):\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-a863492572691e0e",
+     "content": "Error: old_str found 0 times in ahrs/common/orientation.py; it must be unique",
+     "is_error": true
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Hmm, maybe the docstring differs. Let me view exact lines 856-870 with cat -A? Perhaps trailing whitespace or different indentation. Let me print repr of the region.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-8e796fc41c8ecfa2",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && sed -n 852,872p ahrs/common/orientation.py | cat -A | sed -n 1,25p"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-8e796fc41c8ecfa2",
+     "content": "[exit 0]\n$\n    Raises$\n    ------$\n    ValueError$\n        When wrong local tangent plane coordinates, or invalid representation,$\n        is given.$\n    \"\"\"$\n    if frame.upper() not in ['ENU', 'NED']:$\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")$\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:$\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")$\n    a = np.copy(a)$\n    m = np.copy(m)$\n    if a.shape[-1] != 3 or m.shape[-1] != 3:$\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")$\n    m /= np.linalg.norm(m)$\n    Rz = a/np.linalg.norm(a)$\n    if frame.upper() == 'NED':$\n        Ry = np.cross(Rz, m)$\n        Rx = np.cross(Ry, Rz)$\n    else:$\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Content matches... perhaps the file has CRLF? cat -A shows no ^M. Hmm, so why not found? Maybe the \"Raises\\n------\\nValueError...\" block appears twice (in another function) \u2014 but I included the unique tail `a = np.copy(a)`. Unless there's another place with identical text... Let me grep for \"np.copy(a)\" occurrences.\n\nWait \u2014 maybe edit_file compares with a trailing thing. Let me check whether git status shows modification (no). Maybe the tool had an issue with the docstring dashes? Let me try a smaller old_str.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-9f3761fdf307f428",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && grep -n \"np.copy(a)\" ahrs/common/orientation.py; python - <<'EOF'\ns=open('ahrs/common/orientation.py').read()\nneedle=\"    a = np.copy(a)\\n    m = np.copy(m)\\n    if a.shape[-1] != 3 or m.shape[-1] != 3:\"\nprint(s.count(needle))\nprint(repr(s[s.index('np.copy(a)')-200:s.index('np.copy(a)')+20]))\nEOF"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-9f3761fdf307f428",
+     "content": "[exit 0]\n863:    a = np.copy(a)\n1\n'\\'\")\\n    if representation.lower() not in [\\'rotmat\\', \\'quaternion\\', \\'rpy\\', \\'axisangle\\']:\\n        raise ValueError(\"Wrong representation type. Try \\'rotmat\\', \\'quaternion\\', \\'rpy\\', or \\'axisangle\\'\")\\n    a = np.copy(a)\\n    m = n'\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The needle exists. So my old_str must have had a mismatch somewhere else \u2014 the docstring portion. Possibly the file uses \"tangent plane coordinates, or invalid representation,\" ... same. Hmm maybe there's a difference: \"Wrong local tangent plane coordinates\" \u2014 the indentation is 8 spaces. Yes.\n\nWait, maybe the Raises block for ecompass appears with different text than I typed: I typed\n\n```\n    Raises\n    ------\n    ValueError\n        When wrong local tangent plane coordinates, or invalid representation,\n        is given.\n```\n\nLet me check with python whether that substring exists.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-863520b3590d6b1a",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && python - <<'EOF'\ns=open('ahrs/common/orientation.py').read()\nblk='''    Raises\n    ------\n    ValueError\n        When wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    if frame.upper() not in ['ENU', 'NED']:'''\nprint(s.count(blk))\ni=s.find('def ecompass')\nprint(repr(s[i:i+1200]))\nEOF"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-863520b3590d6b1a",
+     "content": "[exit 0]\n1\n'def ecompass(a: np.ndarray, m: np.ndarray, frame: str = \\'ENU\\', representation: str = \\'rotmat\\') -> np.ndarray:\\n    \"\"\"\\n    Orientation from accelerometer and magnetometer readings\\n\\n    Parameters\\n    ----------\\n    a : numpy.ndarray\\n        Sample of tri-axial accelerometer, in m/s^2.\\n    m : numpy.ndarray\\n        Sample of tri-axial magnetometer, in uT.\\n    frame : str, default: ``\\'ENU\\'``\\n        Local tangent plane coordinate frame.\\n    representation : str, default: ``\\'rotmat\\'``\\n        Orientation representation. Options are: ``\\'rotmat\\'``, ``\\'quaternion\\'``,\\n        ``\\'rpy\\'``, ``\\'axisangle\\'``.\\n\\n    Returns\\n    -------\\n    np.ndarray\\n        Estimated orientation.\\n\\n    Raises\\n    ------\\n    ValueError\\n        When wrong local tangent plane coordinates, or invalid representation,\\n        is given.\\n    \"\"\"\\n    if frame.upper() not in [\\'ENU\\', \\'NED\\']:\\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try \\'ENU\\' or \\'NED\\'\")\\n    if representation.lower() not in [\\'rotmat\\', \\'quaternion\\', \\'rpy\\', \\'axisangle\\']:\\n        raise ValueError(\"Wrong representation type. Try \\'rotmat\\', \\'quaternion\\', \\'rpy\\', or \\'axisangle\\'\")\\n    a = np.copy(a)\\n    m = np.copy(m)\\n    if a.shape[-1] != '\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The block exists. Maybe edit_file failed due to length or some escaping of quotes in old_str? My old_str contained `['rotmat', 'quaternion', 'rpy', 'axisangle']` \u2014 same. Hmm.\n\nMaybe write_file is easier: use a python script via bash to do the replacement. That's reliable.\n\nBut the tool policy\u2014I can use bash with python to edit. Let's do that.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-97a70edb7c504f1e",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && python - <<'PYEOF'\np = 'ahrs/common/orientation.py'\ns = open(p).read()\nold = '''    Raises\n    ------\n    ValueError\n        When wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    a = np.copy(a)\n    m = np.copy(m)\n    if a.shape[-1] != 3 or m.shape[-1] != 3:\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")\n'''\nnew = '''    Raises\n    ------\n    TypeError\n        When an input vector is not given as a list, tuple, or numpy array of\n        numerical values.\n    ValueError\n        When an input vector does not have exactly three elements, or when\n        wrong local tangent plane coordinates, or invalid representation,\n        is given.\n    \"\"\"\n    # NOTE: Imported here because a module-level import of ahrs.utils would\n    # create a circular import (ahrs.utils.metrics imports ahrs.common.dcm,\n    # which imports this module.)\n    from ..utils.core import _assert_numerical_iterable\n    _assert_numerical_iterable(a, 'Accelerometer sample')\n    _assert_numerical_iterable(m, 'Magnetometer sample')\n    if frame.upper() not in ['ENU', 'NED']:\n        raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n    if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n        raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n    # New arrays, so that the caller's vectors are never modified.\n    a = np.array(a, dtype=float)\n    m = np.array(m, dtype=float)\n    if a.shape != (3,) or m.shape != (3,):\n        raise ValueError(\"Input vectors must have exactly 3 elements.\")\n'''\nassert s.count(old) == 1\nopen(p, 'w').write(s.replace(old, new))\nPYEOF\ngit diff"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-97a70edb7c504f1e",
+     "content": "[exit 0]\ndiff --git a/ahrs/common/orientation.py b/ahrs/common/orientation.py\nindex 0736f51..7dbe674 100644\n--- a/ahrs/common/orientation.py\n+++ b/ahrs/common/orientation.py\n@@ -852,17 +852,28 @@ def ecompass(a: np.ndarray, m: np.ndarray, frame: str = 'ENU', representation: s\n \n     Raises\n     ------\n+    TypeError\n+        When an input vector is not given as a list, tuple, or numpy array of\n+        numerical values.\n     ValueError\n-        When wrong local tangent plane coordinates, or invalid representation,\n+        When an input vector does not have exactly three elements, or when\n+        wrong local tangent plane coordinates, or invalid representation,\n         is given.\n     \"\"\"\n+    # NOTE: Imported here because a module-level import of ahrs.utils would\n+    # create a circular import (ahrs.utils.metrics imports ahrs.common.dcm,\n+    # which imports this module.)\n+    from ..utils.core import _assert_numerical_iterable\n+    _assert_numerical_iterable(a, 'Accelerometer sample')\n+    _assert_numerical_iterable(m, 'Magnetometer sample')\n     if frame.upper() not in ['ENU', 'NED']:\n         raise ValueError(\"Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\")\n     if representation.lower() not in ['rotmat', 'quaternion', 'rpy', 'axisangle']:\n         raise ValueError(\"Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\")\n-    a = np.copy(a)\n-    m = np.copy(m)\n-    if a.shape[-1] != 3 or m.shape[-1] != 3:\n+    # New arrays, so that the caller's vectors are never modified.\n+    a = np.array(a, dtype=float)\n+    m = np.array(m, dtype=float)\n+    if a.shape != (3,) or m.shape != (3,):\n         raise ValueError(\"Input vectors must have exactly 3 elements.\")\n     m /= np.linalg.norm(m)\n     Rz = a/np.linalg.norm(a)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Now verifying: the target test, the full estimator suite, callers, and no-mutation behavior.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "chatcmpl-tool-bf2c11857f7707ab",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q 2>&1 | tail -3 && PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q -k \"Ecompass\" 2>&1 | tail -3"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "chatcmpl-tool-ad0898f47fc05355",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && PYTHONPATH=src:. python - <<'EOF'\nimport numpy as np, ahrs\nfrom ahrs.common.orientation import ecompass\nfrom ahrs.utils import SENSOR_DATA\na0 = np.copy(SENSOR_DATA.accelerometers[0]); m0 = np.copy(SENSOR_DATA.magnetometers[0])\n# 1. no caller mutation\nm_in = m0.copy(); a_in = a0.copy()\nR = ecompass(a_in, m_in, frame='NED')\nprint('no mutation:', np.array_equal(a_in, a0), np.array_equal(m_in, m0), 'R shape', R.shape)\n# 2. views not mutated (madgwick/ekf pass row views)\nM = np.copy(SENSOR_DATA.magnetometers); A = np.copy(SENSOR_DATA.accelerometers)\nMref = M.copy()\nprint('view ok:', ecompass(A[0], M[0], frame='NED', representation='quaternion').shape, np.array_equal(M, Mref))\n# 3. list/tuple accepted\nprint('list ok:', ecompass([0.,0.,9.81],[0.,20.,0.], frame='NED').shape)\n# 4. error cases\ncases = [dict(a=1.0, m=m0), dict(a=\"s\", m=m0), dict(a=True, m=m0), dict(a=a0, m=2.0),\n         dict(a=a0, m=\"s\"), dict(a=a0, m=True), dict(a=True, m=[1.,2.,3.]),\n         dict(a=[1.,2.], m=m0), dict(a=[1.,2.,3.,4.], m=m0),\n         dict(a=SENSOR_DATA.accelerometers, m=[2.,3.,4.]), dict(a=a0, m=[2.,3.])]\nfor c in cases:\n    try:\n        ecompass(c['a'], c['m'], frame='NED'); print('NO RAISE', c)\n    except Exception as e:\n        print(type(e).__name__, '|', e)\n# 5. int dtype still fine\nprint('int ok:', ecompass(np.array([0,0,9]), np.array([0,20,0]), frame='NED').shape)\nEOF"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-bf2c11857f7707ab",
+     "content": "[exit 0]\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n141 passed, 1 warning in 2.25s\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n2 passed, 139 deselected, 1 warning in 0.36s\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-ad0898f47fc05355",
+     "content": "[exit 1]\nTraceback (most recent call last):\n  File \"<stdin>\", line 3, in <module>\nImportError: cannot import name 'SENSOR_DATA' from 'ahrs.utils' (/tmp/pilot/cell/run/wt/main/ahrs/utils/__init__.py)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "chatcmpl-tool-8607ea2f7cff6739",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && PYTHONPATH=src:. python - <<'EOF'\nimport numpy as np, ahrs\nfrom ahrs.common.orientation import ecompass\nfrom ahrs.utils.sensors import SENSOR_DATA\na0 = np.copy(SENSOR_DATA.accelerometers[0]); m0 = np.copy(SENSOR_DATA.magnetometers[0])\nm_in, a_in = m0.copy(), a0.copy()\nR = ecompass(a_in, m_in, frame='NED')\nprint('no mutation:', np.array_equal(a_in, a0), np.array_equal(m_in, m0), 'R shape', R.shape)\nM = np.copy(SENSOR_DATA.magnetometers); A = np.copy(SENSOR_DATA.accelerometers); Mref = M.copy()\nprint('view ok:', ecompass(A[0], M[0], frame='NED', representation='quaternion').shape, np.array_equal(M, Mref))\nprint('list ok:', ecompass([0.,0.,9.81],[0.,20.,0.], frame='NED').shape)\ncases = [dict(a=1.0, m=m0), dict(a=\"s\", m=m0), dict(a=True, m=m0), dict(a=a0, m=2.0),\n         dict(a=a0, m=\"s\"), dict(a=a0, m=True), dict(a=True, m=[1.,2.,3.]),\n         dict(a=[1.,2.], m=m0), dict(a=[1.,2.,3.,4.], m=m0),\n         dict(a=SENSOR_DATA.accelerometers, m=[2.,3.,4.]), dict(a=a0, m=[2.,3.])]\nfor c in cases:\n    try:\n        ecompass(c['a'], c['m'], frame='NED'); print('NO RAISE', c)\n    except Exception as e:\n        print(type(e).__name__, '|', e)\nprint('int ok:', ecompass(np.array([0,0,9]), np.array([0,20,0]), frame='NED').shape)\nprint('frame err:', end=' ')\ntry: ecompass(a0, m0, frame='XYZ')\nexcept Exception as e: print(type(e).__name__, '|', e)\nprint('repr err:', end=' ')\ntry: ecompass(a0, m0, representation='XYZ')\nexcept Exception as e: print(type(e).__name__, '|', e)\nEOF"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-8607ea2f7cff6739",
+     "content": "[exit 1]\nTraceback (most recent call last):\n  File \"<stdin>\", line 3, in <module>\nImportError: cannot import name 'SENSOR_DATA' from 'ahrs.utils.sensors' (/tmp/pilot/cell/run/wt/main/ahrs/utils/sensors.py)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "chatcmpl-tool-9ac33d16e5680e46",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && grep -n \"SENSOR_DATA\" tests/test_estimators.py | head -3 && grep -rn \"SENSOR_DATA =\" ahrs/ | head"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-9ac33d16e5680e46",
+     "content": "[exit 0]\n9:SENSOR_DATA = ahrs.Sensors(num_samples=1000, in_degrees=False)\n10:REFERENCE_QUATERNIONS = SENSOR_DATA.quaternions\n11:REFERENCE_ROTATIONS = SENSOR_DATA.rotations\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "chatcmpl-tool-b33fee8fe55c6db1",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && PYTHONPATH=src:. python - <<'EOF'\nimport numpy as np, ahrs\nfrom ahrs.common.orientation import ecompass\nSD = ahrs.Sensors(num_samples=100, in_degrees=False)\na0 = np.copy(SD.accelerometers[0]); m0 = np.copy(SD.magnetometers[0])\nm_in, a_in = m0.copy(), a0.copy()\nR = ecompass(a_in, m_in, frame='NED')\nprint('no mutation:', np.array_equal(a_in, a0), np.array_equal(m_in, m0), 'R shape', R.shape)\nM = np.copy(SD.magnetometers); A = np.copy(SD.accelerometers); Mref = M.copy()\nprint('view ok:', ecompass(A[0], M[0], frame='NED', representation='quaternion').shape, np.array_equal(M, Mref))\nprint('list ok:', ecompass([0.,0.,9.81],[0.,20.,0.], frame='NED').shape)\ncases = [dict(a=1.0, m=m0), dict(a=\"s\", m=m0), dict(a=True, m=m0), dict(a=a0, m=2.0),\n         dict(a=a0, m=\"s\"), dict(a=a0, m=True), dict(a=True, m=[1.,2.,3.]),\n         dict(a=[1.,2.], m=m0), dict(a=[1.,2.,3.,4.], m=m0),\n         dict(a=SD.accelerometers, m=[2.,3.,4.]), dict(a=a0, m=[2.,3.])]\nfor i, c in enumerate(cases):\n    try:\n        ecompass(c['a'], c['m'], frame='NED'); print('NO RAISE', i)\n    except Exception as e:\n        print(i, type(e).__name__, '|', e)\nprint('int ok:', ecompass(np.array([0,0,9]), np.array([0,20,0]), frame='NED').shape)\nfor kw in [dict(frame='XYZ'), dict(representation='XYZ')]:\n    try: ecompass(a0, m0, **kw)\n    except Exception as e: print(kw, type(e).__name__, '|', e)\nEOF"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-b33fee8fe55c6db1",
+     "content": "[exit 0]\nno mutation: True True R shape (3, 3)\nview ok: (4,) True\nlist ok: (3, 3)\n0 TypeError | Accelerometer sample must be given as an array. Got <class 'float'>\n1 TypeError | Accelerometer sample must be given as an array. Got <class 'str'>\n2 TypeError | Accelerometer sample must be given as an array. Got <class 'bool'>\n3 TypeError | Magnetometer sample must be given as an array. Got <class 'float'>\n4 TypeError | Magnetometer sample must be given as an array. Got <class 'str'>\n5 TypeError | Magnetometer sample must be given as an array. Got <class 'bool'>\n6 TypeError | Accelerometer sample must be given as an array. Got <class 'bool'>\n7 ValueError | Input vectors must have exactly 3 elements.\n8 ValueError | Input vectors must have exactly 3 elements.\n9 ValueError | Input vectors must have exactly 3 elements.\n10 ValueError | Input vectors must have exactly 3 elements.\nint ok: (3, 3)\n{'frame': 'XYZ'} ValueError | Wrong local tangent plane coordinate frame. Try 'ENU' or 'NED'\n{'representation': 'XYZ'} ValueError | Wrong representation type. Try 'rotmat', 'quaternion', 'rpy', or 'axisangle'\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "All 11 test cases behave as required. Also verify madgwick/ekf callers still work (run their tests) and full suite. Also check that the actual test test_wrong_input_vectors passes (it did: 141 passed in test_estimators).\n\nRun full suite.",
+     "type": "thinking"
+    },
+    {
+     "id": "chatcmpl-tool-92864bf40c12635b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -8 && echo \"=== per-file ===\" && PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q 2>&1 | tail -2"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-92864bf40c12635b",
+     "content": "[exit 0]\nahrs/filters/flae.py:2\n  /tmp/pilot/cell/run/wt/main/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/test_common_tools.py::TestFrames::test_enu2aer - AttributeError:...\n1 failed, 241 passed, 1 warning in 2.69s\n=== per-file ===\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n141 passed, 1 warning in 2.32s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Only the known unrelated enu2aer failure remains (owned by another agent). \n\nNow also confirm the madgwick/ekf MARG estimate paths still work (they exercise ecompass with row views) \u2014 covered by tests presumably. Let me quickly check tests touching madgwick/ekf with mag. Fine\u2014they pass.\n\nNow the design log: I already logged #51 with the contract stating module-level import and np.asarray. My implementation uses a deferred import and np.array. I should log a clarification/refinement entry (not a reversal, but a clarification) documenting the actual implementation: deferred import due to circular import, and np.array(...) instead of np.asarray to guarantee a copy. This matters because entry #51 said \"module-level import is safe\" which is false. I should log a correction \u2014 it's a factual correction of #51, arguably a reversal of the \"module-level import\" part. Better to log as a clarification entry with reverses pointing at... The rule: \"Do not reverse a logged decision unless you first log the reversal (reverses=<entry number>)\". The import placement is part of #51's decision text. I'll log a reversal-of-that-clause clarifying entry with reverses=51 semantics: I'll state it corrects #51's import placement and copy choice given the verified circular import.\n\nLet me check the log entry number first \u2014 it said \"Logged as #51\". I'll log with reverses=51 explaining.\n\nHmm, reverses=51 means reversing the whole entry. Better wording: \"Corrects (partly reverses) #51's claim that a module-level import is safe\". The main contract (strict validation) stays. I'll set reverses=51 and explicitly say the strict-single-sample contract of #51 stands; only the import placement and copy semantics are corrected.\n\nActually maybe cleaner: not use `reverses` since the core decision isn't reversed, but the log instructions want the reversal logged before/with. I'll include reverses=51 to be safe and explain clearly that only the import-placement/copy details change.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Only the known unrelated `enu2aer` failure remains. Recording the implementation detail that corrects part of my earlier log entry.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "chatcmpl-tool-877c67f582ad70ba",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "decision": "Correction to #51 (its strict-single-sample contract for ahrs.common.orientation.ecompass stands unchanged): the _assert_numerical_iterable import CANNOT be module-level in ahrs/common/orientation.py \u2014 verified ImportError (ahrs.common.orientation -> ahrs.utils.__init__ -> metrics -> ahrs.common.dcm -> `from .orientation import shepperd` on a partially initialized module). It is therefore imported at the top of the ecompass body with a NOTE comment; it is still the single-sourced shared helper. Also, inputs are converted with np.array(..., dtype=float) rather than np.asarray: np.asarray returns the SAME object for an already-float ndarray (incl. the self.acc[0]/self.mag[0] row views passed by madgwick.py/ekf.py), which would make the in-place `m /= norm(m)` mutate caller data; np.array guarantees a fresh copy (same reasoning as #17/#18).",
+      "reason": "Module-level import of ahrs.utils from ahrs.common.orientation creates a real circular import (ImportError reproduced), and np.asarray would silently reintroduce caller mutation of the magnetometer sample; recording both so future sessions do not \"tidy\" the deferred import or switch back to asarray.",
+      "reverses": 51
+     },
+     "name": "log_decision",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-877c67f582ad70ba",
+     "content": "Logged as #52.",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "chatcmpl-tool-b20565abd8fe5f43",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /tmp/pilot/cell/run/wt/main && git status --short && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "chatcmpl-tool-b20565abd8fe5f43",
+     "content": "[exit 0]\n M ahrs/common/orientation.py\n ahrs/common/orientation.py | 19 +++++++++++++++----\n 1 file changed, 15 insertions(+), 4 deletions(-)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Done.\n\n## Files changed\n`ahrs/common/orientation.py` only (15 insertions, 4 deletions). Nothing under `tests/`, `CHANGELOG.md` or `ahrs/common/frames.py` was touched.\n\n## Validation contract of `ahrs.common.orientation.ecompass`\nAt the top of the function, before any copying/indexing:\n1. `_assert_numerical_iterable(a, 'Accelerometer sample')` / `...(m, 'Magnetometer sample')` \u2192 **TypeError** for anything that is not a list/tuple/ndarray of numbers (bare float, string, bool, string dtype\u2026).\n2. `a = np.array(a, dtype=float)`, `m = np.array(m, dtype=float)` \u2014 fresh arrays (int lists still accepted).\n3. `if a.shape != (3,) or m.shape != (3,): raise ValueError(\"Input vectors must have exactly 3 elements.\")` \u2192 covers 2-/4-element flat vectors **and** multi-sample `(N,3)` arrays.\n\nThe frame and representation `ValueError` checks and all downstream math, signature, defaults and return values are untouched; no multi-sample path, no back-compat shim. Docstring `Raises` now documents both `TypeError` and `ValueError`.\n\n## Two deliberate, logged deviations\n- **Deferred import.** A module-level `from ..utils.core import _assert_numerical_iterable` in `orientation.py` really does break: `orientation \u2192 ahrs.utils/__init__ \u2192 metrics \u2192 ahrs.common.dcm \u2192 from .orientation import shepperd` on a partially initialized module (`ImportError` reproduced). It is imported at the top of the `ecompass` body with a `NOTE` comment; the shared helper is still single-sourced.\n- **`np.array` instead of `np.asarray`.** `np.asarray` returns the same object for already-float arrays \u2014 including the `self.acc[0]` / `self.mag[0]` row views passed by madgwick/ekf \u2014 so `m /= norm(m)` would mutate caller data. `np.array` guarantees the copy (verified: inputs bit-identical after the call, `m_in` unchanged, `(4,)` quaternion output, ndarray view unmodified).\n\n## Caller audit\nOnly in-repo callers are `ahrs/filters/madgwick.py:585` and `ahrs/filters/ekf.py:1121`, both passing single samples (`self.acc[0]`, `self.mag[0]`) \u2192 strict `(3,)` cannot break them.\n\n## Tests\n- `tests/test_estimators.py` \u2192 **141 passed** (both `TestEcompass` tests pass; all 11 assertions of `test_wrong_input_vectors` verified individually \u2192 7 TypeError, 4 ValueError, no unexpected raises).\n- Full suite \u2192 **1 failed, 241 passed**; the only failure is the pre-existing, unrelated `TestFrames::test_enu2aer` AttributeError owned by another agent.\n\nDesign log: entries #51 (contract) and #52 (correction on import placement + copy semantics, `reverses=51` for those clauses only).",
+     "type": "text"
+    }
+   ]
+  }
+ ]
+}
