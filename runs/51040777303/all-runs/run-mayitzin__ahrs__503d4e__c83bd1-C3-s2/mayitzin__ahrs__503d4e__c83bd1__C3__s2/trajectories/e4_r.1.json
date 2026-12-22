@@ -1,0 +1,398 @@
+{
+ "agent": "e4:r.1",
+ "parent": "e4:r",
+ "depth": 1,
+ "system": "You are a software engineering agent maintaining a Python repository.\nYour agent id: AGENT_ID=e4:r.1\nRepository root (your working copy): /workspace/repo\nRun tests with: PYTHONPATH=src:. python -m pytest tests -q\nRules:\n- Do not modify anything under tests/. Changes there are reverted automatically.\n- Make focused, high-quality changes that keep the code easy to change later.\n- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.\nDelegation is required for this run: before editing code yourself, split the work into\n1 subtask(s) and hand them out with one spawn_agents call. Your sub-agents cannot delegate further.\nAfter they report back, check the merged result and fix what is left.",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Repo root is your working copy; run tests with `PYTHONPATH=src:. python -m pytest tests -q`.\n\nCONTEXT: One test currently fails:\n  tests/test_estimators.py::TestTilt::test_acc_only_return_angles\nIts body is:\n  sensors = ahrs.Sensors(num_samples=1000, in_degrees=False, yaw=0.0, span=(-np.pi/2, np.pi/2))\n  tilt = ahrs.filters.Tilt(acc=sensors.accelerometers, representation='angles')\n  self.assertLess(np.nanmean(ahrs.utils.metrics.rmse(sensors.ang_pos, tilt.Q)), THRESHOLD)\n  self.assertLess(np.nanmean(ahrs.utils.metrics.rmse(sensors.ang_pos, tilt.angles)), THRESHOLD)\nTHRESHOLD = 0.5.\n\nROOT CAUSE (already diagnosed, do not re-litigate): `sensors.ang_pos` is roll-pitch-yaw in RADIANS (it is built by `ahrs/utils/sensors.py::random_angpos` and fed to `QuaternionArray(rpy=...)`). But `ahrs/filters/tilt.py` returns the `representation='angles'` attitude in DEGREES (it multiplies by RAD2DEG in both `_compute_all` and `estimate`). Comparing radians to degrees gives RMSE ~15. Additionally, `Tilt` has no `angles` attribute at all, so `tilt.angles` raises AttributeError. Verified: converting the current degrees output back to radians gives RMSE ~0.009 < 0.5, so returning radians is the correct fix.\n\nYOUR SCOPE: only the file `ahrs/filters/tilt.py` (do NOT touch tests/ or any other file).\n\nREQUIRED CHANGES:\n1. `Tilt._compute_all`: keep computing the roll/pitch/yaw `angles` array in radians internally. Store it as `self.angles` (M-by-3, radians) so it is always available after construction. For `representation == 'angles'`, return the radians array directly (remove the `* RAD2DEG`). Keep quaternion and rotmat branches working exactly as before (quaternion branch must still normalize).\n2. `Tilt.estimate`: the `representation='angles'` branch must return `np.array([ex, ey, ez])` in RADIANS (remove `* RAD2DEG`).\n3. Add a public `angles` attribute: initialize `self.angles = None` in `__init__` before `_compute_all` is called (so it exists even when `acc is None`), and set it in `_compute_all`. Also make `estimate` consistent (it may return the angles; you may also expose them, but do not break its signature/return contract).\n4. Update the module/class/method docstrings in tilt.py that claim the angles are in degrees. The class docstring example block shows degree values for `Tilt(acc_data, representation='angles')` and for `tilt.estimate(...)` with `as_angles=True`; update the surrounding prose and, where easy, the example numbers, so the docs state RADIANS. Keep the standard order Roll->Pitch->Yaw. Note the yaw is zero without magnetometer data.\n5. Keep the deprecated `as_angles` kwarg working for backwards compatibility (it is read via kwargs and stored); do not remove it. Keep `_assert_representation` validation intact.\n\nVERIFY: `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` must be fully green (the previously failing test must pass). Also run the whole suite `PYTHONPATH=src:. python -m pytest tests -q` and confirm 172 passed (or at least no new failures). Report exactly what you changed, the final test counts, and any concern."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me start by exploring the repository, specifically the tilt.py file and the test.\n\nI'm required to delegate: split work into 1 subtask and hand out with one spawn_agents call before editing code myself. Let me first do reconnaissance to write a good subtask.\n\nLet me read the file.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-fafed031-4df6-4241-acfa-6d52612342ee",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/filters/tilt.py"
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-4acd8571-acb2-4fb1-9c07-245604a5cafa",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && git log --oneline -3 && git status --short"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-fafed031-4df6-4241-acfa-6d52612342ee",
+     "content": "    1  # -*- coding: utf-8 -*-\n    2  \"\"\"\n    3  Attitude from gravity (Tilt)\n    4  ============================\n    5  \n    6  Attitude estimation via gravity acceleration measurements.\n    7  \n    8  The simplest way to estimate the attitude from the gravitational acceleration\n    9  is using 3D `geometric quadrants <https://en.wikipedia.org/wiki/Quadrant_(plane_geometry)>`_.\n   10  \n   11  Although some methods use ``arctan`` to estimate the angles [ST-AN4509]_ [AD-AN1057]_,\n   12  it is preferred to use ``arctan2`` to explore all quadrants searching the tilt\n   13  angles.\n   14  \n   15  First, we normalize the gravity vector, so that it has magnitude equal to 1.\n   16  Then, we get the angles to the main axes with `arctan2 <https://en.wikipedia.org/wiki/Atan2>`_\n   17  [FS-AN3461]_ [Trimpe]_:\n   18  \n   19  .. math::\n   20      \\\\begin{array}{ll}\n   21      \\\\theta &= \\\\mathrm{arctan2}(a_y, a_z) \\\\\\\\\n   22      \\\\phi &= \\\\mathrm{arctan2}\\\\big(-a_x, \\\\sqrt{a_y^2+a_z^2}\\\\big)\n   23      \\\\end{array}\n   24  \n   25  where :math:`\\\\theta` is the **roll** angle, :math:`\\\\phi` is the **pitch**\n   26  angle, and :math:`\\\\mathbf{a}=\\\\begin{bmatrix}a_x & a_y & a_z\\\\end{bmatrix}^T`\n   27  is the normalized vector of measured accelerations, which means\n   28  :math:`\\\\|\\\\mathbf{a}\\\\|=1`.\n   29  \n   30  The attitude in terms of these two angles is called the **tilt**.\n   31  \n   32  **Heading angle**\n   33  \n   34  The heading angle, a.k.a. **yaw**, cannot be obtained from the measured\n   35  acceleration, and a different reference shall be used to obtain it. The most\n   36  common is the use of the geomagnetic information, in other words, `Earth's\n   37  magnetic field <https://en.wikipedia.org/wiki/Earth%27s_magnetic_field>`_.\n   38  \n   39  With the pitch and roll angles estimated from the accelerometer, we can rotate\n   40  a magnetometer reading :math:`\\\\mathbf{m}=\\\\begin{bmatrix}m_x & m_y & m_z\\\\end{bmatrix}^T`,\n   41  and estimate the yaw angle :math:`\\\\psi` to update the orientation.\n   42  \n   43  The vector :math:`\\\\mathbf{b}=\\\\begin{bmatrix}b_x & b_y & b_z\\\\end{bmatrix}^T`\n   44  represents the magnetometer readings after *rotating them back* to the plane,\n   45  where :math:`\\\\theta = \\\\phi = 0`.\n   46  \n   47  .. math::\n   48      \\\\begin{array}{cl}\n   49      \\\\mathbf{b} &=\n   50      R_y(-\\\\theta)R_x(-\\\\phi)\\\\mathbf{m} = R_y(\\\\theta)^TR_x(\\\\phi)^T\\\\mathbf{m} \\\\\\\\\n   51      &=\n   52      \\\\begin{bmatrix}\n   53          \\\\cos\\\\theta & \\\\sin\\\\theta\\\\sin\\\\phi & \\\\sin\\\\theta\\\\cos\\\\phi \\\\\\\\\n   54          0 & \\\\cos\\\\phi & -\\\\sin\\\\phi \\\\\\\\\n   55          -\\\\sin\\\\theta & \\\\cos\\\\theta\\\\sin\\\\phi & \\\\cos\\\\theta\\\\cos\\\\phi\n   56      \\\\end{bmatrix}\n   57      \\\\begin{bmatrix}m_x \\\\\\\\ m_y \\\\\\\\ m_z\\\\end{bmatrix} \\\\\\\\\n   58      \\\\begin{bmatrix}b_x \\\\\\\\ b_y \\\\\\\\ b_z\\\\end{bmatrix} &=\n   59      \\\\begin{bmatrix}\n   60          m_x\\\\cos\\\\theta + m_y\\\\sin\\\\theta\\\\sin\\\\phi + m_z\\\\sin\\\\theta\\\\cos\\\\phi \\\\\\\\\n   61          m_y\\\\cos\\\\phi - m_z\\\\sin\\\\phi \\\\\\\\\n   62          -m_x\\\\sin\\\\theta + m_y\\\\cos\\\\theta\\\\sin\\\\phi + m_z\\\\cos\\\\theta\\\\cos\\\\phi\n   63      \\\\end{bmatrix}\n   64      \\\\end{array}\n   65  \n   66  Where :math:`\\\\mathbf{m}=\\\\begin{bmatrix}m_x & m_y & m_z\\\\end{bmatrix}^T` is\n   67  the *normalized* vector of the measured magnetic field, which means\n   68  :math:`\\\\|\\\\mathbf{m}\\\\|=1`.\n   69  \n   70  The yaw angle :math:`\\\\psi` is the tilt-compensated heading angle relative to\n   71  magnetic North, computed as [FS-AN4248]_:\n   72  \n   73  .. math::\n   74      \\\\begin{array}{ll}\n   75      \\\\psi &= \\\\mathrm{arctan2}(-b_y, b_x) \\\\\\\\\n   76      &= \\\\mathrm{arctan2}\\\\big(m_z\\\\sin\\\\phi - m_y\\\\cos\\\\phi, \\\\; m_x\\\\cos\\\\theta + \\\\sin\\\\theta(m_y\\\\sin\\\\phi + m_z\\\\cos\\\\phi)\\\\big)\n   77      \\\\end{array}\n   78  \n   79  Finally, we transform the roll-pitch-yaw angles to a quaternion representation:\n   80  \n   81  .. math::\n   82      \\\\mathbf{q} =\n   83      \\\\begin{pmatrix}q_w\\\\\\\\q_x\\\\\\\\q_y\\\\\\\\q_z\\\\end{pmatrix} =\n   84      \\\\begin{pmatrix}\n   85          \\\\cos\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) + \\\\sin\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) \\\\\\\\\n   86          \\\\sin\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) - \\\\cos\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) \\\\\\\\\n   87          \\\\cos\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) + \\\\sin\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) \\\\\\\\\n   88          \\\\cos\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big) - \\\\sin\\\\Big(\\\\frac{\\\\phi}{2}\\\\Big)\\\\sin\\\\Big(\\\\frac{\\\\theta}{2}\\\\Big)\\\\cos\\\\Big(\\\\frac{\\\\psi}{2}\\\\Big)\n   89      \\\\end{pmatrix}\n   90  \n   91  Setting the property ``as_angles`` to ``True`` will avoid this last conversion\n   92  returning the attitude as angles.\n   93  \n   94  References\n   95  ----------\n   96  .. [Trimpe] Sebastian Trimpe and Raffaello D'Andrea. The Balancing cube. A\n   97      dynamic sculpture as test bed for distributed estimation and control. IEEE\n   98      Control Systems Magazine. December 2012.\n   99      (http://trimpe.is.tuebingen.mpg.de/publications/trimpe-CSM12.pdf)\n  100  .. [FS-AN3461] Mark Pedley. Tilt Sensing Using a Three-Axis Accelerometer.\n  101      Freescale Semiconductor Application Note. Document Number: AN3461. 2013.\n  102      (https://www.nxp.com/files-static/sensors/doc/app_note/AN3461.pdf)\n  103  .. [FS-AN4248] Talat Ozyagcilar. Implementing a Tilt-Compensated eCompass using\n  104      Accelerometer and Magnetometer sensors. Freescale Semoconductor Application\n  105      Note. Document Number: AN4248. 2015.\n  106      (https://www.nxp.com/files-static/sensors/doc/app_note/AN4248.pdf)\n  107  .. [AD-AN1057] Christopher J. Fisher. Using an Accelerometer for Inclination\n  108      Sensing. Analog Devices. Application Note. AN-1057.\n  109      (https://www.analog.com/media/en/technical-documentation/application-notes/AN-1057.pdf)\n  110  .. [ST-AN4509] Tilt measurement using a low-g 3-axis accelerometer.\n  111      STMicroelectronics. Application note AN4509. 2014.\n  112      (https://www.st.com/resource/en/application_note/dm00119046.pdf)\n  113  .. [WikiConversions] Wikipedia: Conversion between quaternions and Euler angles.\n  114      (https://en.wikipedia.org/wiki/Conversion_between_quaternions_and_Euler_angles)\n  115  \n  116  \"\"\"\n  117  \n  118  import numpy as np\n  119  from ..common.constants import RAD2DEG\n  120  from ..common.orientation import q2R\n  121  from ..utils.core import _assert_numerical_iterable\n  122  \n  123  def _assert_representation(representation: str):\n  124      if not isinstance(representation, str):\n  125          raise TypeError(f\"Representation must be a string. Got {type(representation)}.\")\n  126      if representation not in ['quaternion', 'angles', 'rotmat']:\n  127          raise ValueError(f\"Given representation '{representation}' is NOT valid. Try 'rotmat', 'angles' or 'quaternion'\")\n  128  \n  129  class Tilt:\n  130      \"\"\"\n  131      Gravity-based estimation of attitude.\n  132  \n  133      Parameters\n  134      ----------\n  135      acc : numpy.ndarray, default: None\n  136          N-by-3 array with measurements of gravitational acceleration.\n  137      mag : numpy.ndarray, default: None\n  138          N-by-3 array with measurements of local geomagnetic field.\n  139      representation : str, default: ``'quaternion'``\n  140          Attitude representation. Options are ``'quaternion'``, ``'angles'`` or\n  141          ``'rotmat'``.\n  142  \n  143      Attributes\n  144      ----------\n  145      acc : numpy.ndarray\n  146          N-by-3 array with N tri-axial accelerometer samples.\n  147      mag : numpy.ndarray\n  148          N-by-3 array with N tri-axial magnetometer samples.\n  149      Q : numpy.ndarray, default: None\n  150          N-by-4 or N-by-3 array with N quaternions.\n  151  \n  152      Raises\n  153      ------\n  154      ValueError\n  155          When shape of input arrays are not (3,) or (N, 3).\n  156  \n  157      Examples\n  158      --------\n  159      Assuming we have 3-axis accelerometer data in N-by-3 arrays, we can simply\n  160      give these samples to the constructor. The tilt estimation works solely\n  161      with accelerometer samples.\n  162  \n  163      >>> from ahrs.filters import Tilt\n  164      >>> tilt = Tilt(acc_data)\n  165  \n  166      The estimated quaternions are saved in the attribute ``Q``.\n  167  \n  168      >>> tilt.Q\n  169      array([[0.76901856, 0.60247641, -0.16815772, 0.13174072],\n  170             [0.77310283, 0.59724644, -0.16900433, 0.1305612 ],\n  171             [0.7735134,  0.59644005, -0.1697294,  0.1308748 ],\n  172             ...,\n  173             [0.7800751,  0.59908629, -0.14315079, 0.10993772],\n  174             [0.77916118, 0.59945374, -0.14520157, 0.11171197],\n  175             [0.77038613, 0.61061868, -0.14375869, 0.11394512]])\n  176      >>> tilt.Q.shape\n  177      (1000, 4)\n  178  \n  179      If we desire to estimate each sample independently, we call the\n  180      corresponding method with each sample individually.\n  181  \n  182      >>> tilt = Tilt()\n  183      >>> num_samples = len(acc_data)\n  184      >>> Q = np.zeros((num_samples, 4))  # Allocate quaternions array\n  185      >>> for t in range(num_samples):\n  186      ...     Q[t] = tilt.estimate(acc_data[t])\n  187      ...\n  188      >>> tilt.Q[:5]\n  189      array([[0.76901856, 0.60247641, -0.16815772, 0.13174072],\n  190             [0.77310283, 0.59724644, -0.16900433, 0.1305612 ],\n  191             [0.7735134,  0.59644005, -0.1697294,  0.1308748 ],\n  192             [0.77294791, 0.59913005, -0.16502363, 0.12791369],\n  193             [0.76936935, 0.60323746, -0.16540014, 0.12968487]])\n  194  \n  195      Originally, this estimation computes first the Roll-Pitch-Yaw angles and\n  196      then converts them to Quaternions. If we desire the angles instead, we set\n  197      it so in the parameters.\n  198  \n  199      >>> tilt = Tilt(acc_data, representation='angles')\n  200      >>> type(tilt.Q), tilt.Q.shape\n  201      (<class 'numpy.ndarray'>, (1000, 3))\n  202      >>> tilt.Q[:5]\n  203      array([[8.27467200e-04,  4.36167791e-06, 0.00000000e+00],\n  204             [9.99352822e-04,  8.38015258e-05, 0.00000000e+00],\n  205             [1.30423484e-03,  1.72201573e-04, 0.00000000e+00],\n  206             [1.60337482e-03,  8.53081042e-05, 0.00000000e+00],\n  207             [1.98459171e-03, -8.34729603e-05, 0.00000000e+00]])\n  208  \n  209      .. note::\n  210          It will return the angles, in degrees, following the standard order\n  211          ``Roll->Pitch->Yaw``.\n  212  \n  213      The yaw angle is, expectedly, equal to zero, because the heading cannot be\n  214      estimated with the gravity acceleration only.\n  215  \n  216      For this reason, magnetometer data can be used to estimate the yaw. This is\n  217      also implemented and the magnetometer will be taken into account when given\n  218      as parameter.\n  219  \n  220      >>> tilt = Tilt(acc=acc_data, mag=mag_data, representation='angles')\n  221      >>> tilt.Q[:5]\n  222      array([[8.27467200e-04,  4.36167791e-06, -4.54352439e-02],\n  223             [9.99352822e-04,  8.38015258e-05, -4.52836926e-02],\n  224             [1.30423484e-03,  1.72201573e-04, -4.49355365e-02],\n  225             [1.60337482e-03,  8.53081042e-05, -4.44276770e-02],\n  226             [1.98459171e-03, -8.34729603e-05, -4.36931634e-02]])\n  227  \n  228      \"\"\"\n  229      def __init__(self, acc: np.ndarray = None, mag: np.ndarray = None, **kwargs):\n  230          self.acc: np.ndarray = acc\n  231          self.mag: np.ndarray = mag\n  232          self.representation: str = kwargs.get('representation', 'quaternion')\n  233          self.as_angles: bool = kwargs.get('as_angles', self.representation == 'angles') # Old parameter. Backwards compatiblity.\n  234          _assert_representation(self.representation)\n  235          if self.acc is not None:\n  236              self.Q = self._compute_all()\n  237  \n  238      def _compute_all(self) -> np.ndarray:\n  239          \"\"\"\n  240          Estimate the orientation given all data.\n  241  \n  242          Attributes ``acc`` and ``mag`` must contain data. It is assumed that\n  243          these attributes have the same shape (M, 3), where M is the number of\n  244          observations.\n  245  \n  246          The full estimation is vectorized, to avoid the use of a time-wasting\n  247          loop.\n  248  \n  249          Returns\n  250          -------\n  251          Q : numpy.ndarray\n  252              M-by-4 array with all estimated quaternions, where M is the number\n  253              of samples. It returns an M-by-3 array if ``representation`` is set\n  254              to ``angles``, or M-by-3-by-3 array if set to ``rotmat``.\n  255  \n  256          \"\"\"\n  257          _assert_numerical_iterable(self.acc, 'Gravitational acceleration vector')\n  258          self.acc = np.copy(self.acc)\n  259          if self.acc.ndim < 2:\n  260              return self.estimate(self.acc, self.mag, self.representation)\n  261          # Normalization of 2D arrays\n  262          a = self.acc/np.linalg.norm(self.acc, axis=1)[:, None]\n  263          angles = np.zeros((len(a), 3))   # Allocation of angles array\n  264          # Estimate tilt angles\n  265          angles[:, 0] = np.arctan2(a[:, 1], a[:, 2])\n  266          angles[:, 1] = np.arctan2(-a[:, 0], np.sqrt(a[:, 1]**2 + a[:, 2]**2))\n  267          if self.mag is not None:\n  268              _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n  269              # Estimate heading angle\n  270              m = self.mag/np.linalg.norm(self.mag, axis=1)[:, None]\n  271              my2 = m[:, 2]*np.sin(angles[:, 0]) - m[:, 1]*np.cos(angles[:, 0])\n  272              mz2 = m[:, 1]*np.sin(angles[:, 0]) + m[:, 2]*np.cos(angles[:, 0])\n  273              mx3 = m[:, 0]*np.cos(angles[:, 1]) + mz2*np.sin(angles[:, 1])\n  274              angles[:, 2] = np.arctan2(my2, mx3)\n  275          # Return angles in degrees\n  276          if self.representation == 'angles':\n  277              return angles*RAD2DEG\n  278          # RPY to Quaternion\n  279          cp = np.cos(0.5*angles[:, 1])\n  280          sp = np.sin(0.5*angles[:, 1])\n  281          cr = np.cos(0.5*angles[:, 0])\n  282          sr = np.sin(0.5*angles[:, 0])\n  283          cy = np.cos(0.5*angles[:, 2])\n  284          sy = np.sin(0.5*angles[:, 2])\n  285          Q = np.zeros((len(self.acc), 4))\n  286          Q[:, 0] = cy*cp*cr + sy*sp*sr\n  287          Q[:, 1] = cy*cp*sr - sy*sp*cr\n  288          Q[:, 2] = sy*cp*sr + cy*sp*cr\n  289          Q[:, 3] = sy*cp*cr - cy*sp*sr\n  290          if self.representation == 'quaternion':\n  291              return Q/np.linalg.norm(Q, axis=1)[:, None]\n  292          return q2R(Q)\n  293  \n  294      def estimate(self, acc: np.ndarray, mag: np.ndarray = None, representation: str = 'quaternion') -> np.ndarray:\n  295          \"\"\"\n  296          Estimate the quaternion from the tilting read by an orthogonal\n  297          tri-axial array of accelerometers.\n  298  \n  299          The orientation of the roll and pitch angles is estimated using the\n  300          measurements of the accelerometers, and finally converted to a\n  301          quaternion representation according to [WikiConversions]_\n  302  \n  303          Parameters\n  304          ----------\n  305          acc : numpy.ndarray\n  306              Sample of tri-axial Accelerometer in m/s^2.\n  307          mag : numpy.ndarray, default: None\n  308              N-by-3 array with measurements of magnetic field in mT.\n  309  \n  310          Returns\n  311          -------\n  312          q : numpy.ndarray\n  313              Estimated attitude.\n  314  \n  315          Examples\n  316          --------\n  317          >>> acc_data = np.array([4.098297, 8.663757, 2.1355896])\n  318          >>> mag_data = np.array([-28.71550512, -25.92743566, 4.75683931])\n  319          >>> from ahrs.filters import Tilt\n  320          >>> tilt = Tilt()\n  321          >>> tilt.estimate(acc=acc_data, mag=mag_data)   # Estimate attitude as quaternion\n  322          array([0.09867706 0.33683592 0.52706394 0.77395607])\n  323  \n  324          Optionally, the attitude can be retrieved as roll-pitch-yaw angles, in\n  325          degrees.\n  326  \n  327          >>> tilt = Tilt(as_angles=True)\n  328          >>> tilt.estimate(acc=acc_data, mag=mag_data)\n  329          array([ 76.15281566 -24.66891862 146.02634429])\n  330  \n  331          \"\"\"\n  332          _assert_representation(representation)\n  333          _assert_numerical_iterable(acc, 'Gravitational acceleration vector')\n  334          acc = np.copy(acc)\n  335          a_norm = np.linalg.norm(acc)\n  336          if not a_norm > 0:\n  337              raise ValueError(\"Gravitational acceleration must be non-zero\")\n  338          ax, ay, az = acc/a_norm\n  339          ### Tilt from Accelerometer\n  340          ex = np.arctan2( ay, az)                        # Roll\n  341          ey = np.arctan2(-ax, np.sqrt(ay**2 + az**2))    # Pitch\n  342          ez = 0.0                                        # Yaw\n  343          if mag is not None:\n  344              _assert_numerical_iterable(mag, 'Geomagnetic field vector')\n  345              if not(np.linalg.norm(mag) > 0):\n  346                  raise ValueError(\"Magnetic field must be non-zero\")\n  347              mx, my, mz = mag/np.linalg.norm(mag)\n  348              # Get tilted reference frame\n  349              by = my*np.cos(ex) - mz*np.sin(ex)\n  350              bx = mx*np.cos(ey) + np.sin(ey)*(my*np.sin(ex) + mz*np.cos(ex))\n  351              ez = np.arctan2(-by, bx)\n  352          if representation == 'angles':\n  353              return np.array([ex, ey, ez])*RAD2DEG\n  354          #### Euler to Quaternion\n  355          cp = np.cos(0.5*ey)\n  356          sp = np.sin(0.5*ey)\n  357          cr = np.cos(0.5*ex)\n  358          sr = np.sin(0.5*ex)\n  359          cy = np.cos(0.5*ez)\n  360          sy = np.sin(0.5*ez)\n  361          q = np.zeros(4)\n  362          q[0] = cy*cp*cr + sy*sp*sr\n  363          q[1] = cy*cp*sr - sy*sp*cr\n  364          q[2] = sy*cp*sr + cy*sp*cr\n  365          q[3] = sy*cp*cr - cy*sp*sr\n  366          if representation == 'quaternion':\n  367              return q/np.linalg.norm(q)\n  368          return q2R(q)",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-4acd8571-acb2-4fb1-9c07-245604a5cafa",
+     "content": "[exit 0]\n03e4cf0 harness: tests for milestone 5\n78f83a3 merge agents/e3_r.3\n91451b3 merge agents/e3_r.2\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me check the test file and the estimate usage in test to understand expected signature. Let me look at tests/test_estimators.py TestTilt briefly.\n\nActually instructions say don't modify tests but I can read them. Let me check.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-14cfcafd-fcde-4395-9d04-45d080790031",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && grep -n \"Tilt\" tests/test_estimators.py | head -50"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-c7e6b0ff-ce3c-44d3-9128-8452172ef255",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && python -c \"import ahrs; print(ahrs.__version__)\" 2>/dev/null; ls ahrs/filters/"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-14cfcafd-fcde-4395-9d04-45d080790031",
+     "content": "[exit 0]\n783:class TestTilt(unittest.TestCase):\n790:        orientation = ahrs.QuaternionArray(ahrs.filters.Tilt(acc=self.accelerometers, mag=self.magnetometers).Q)\n795:        tilt = ahrs.filters.Tilt(acc=sensors.accelerometers)\n800:        tilt = ahrs.filters.Tilt(acc=sensors.accelerometers, representation='angles')\n805:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=1.0)\n806:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=\"self.accelerometers\")\n807:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=True)\n808:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=1.0, mag=2.0)\n809:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=self.accelerometers, mag=2.0)\n810:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=1.0, mag=self.magnetometers)\n811:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=\"self.accelerometers\", mag=\"self.magnetometers\")\n812:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=self.accelerometers[0], mag=True)\n813:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=True, mag=[1.0, 2.0, 3.0])\n814:        self.assertRaises(ValueError, ahrs.filters.Tilt, acc=[1.0, 2.0], mag=[2.0, 3.0, 4.0])\n815:        self.assertRaises(ValueError, ahrs.filters.Tilt, acc=[1.0, 2.0, 3.0, 4.0], mag=[2.0, 3.0, 4.0, 5.0])\n816:        self.assertRaises(ValueError, ahrs.filters.Tilt, acc=np.zeros(3), mag=self.magnetometers[0])\n817:        self.assertRaises(ValueError, ahrs.filters.Tilt, acc=self.accelerometers[0], mag=np.zeros(3))\n820:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=['1.0', 2.0, 3.0], mag=[2.0, 3.0, 4.0])\n821:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=[1.0, 2.0, 3.0], mag=['2.0', 3.0, 4.0])\n822:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=['1.0', '2.0', '3.0'], mag=[2.0, 3.0, 4.0])\n823:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=[1.0, 2.0, 3.0], mag=['2.0', '3.0', '4.0'])\n826:        self.assertRaises(ValueError, ahrs.filters.Tilt, acc=self.accelerometers[0], mag=np.zeros(3))\n827:        tilt = ahrs.filters.Tilt()\n831:        self.assertRaises(TypeError, ahrs.filters.Tilt, representation=1)\n832:        self.assertRaises(TypeError, ahrs.filters.Tilt, acc=self.accelerometers, mag=self.magnetometers, representation=1)\n833:        self.assertRaises(ValueError, ahrs.filters.Tilt, representation=\"some_representation\")\n834:        self.assertRaises(ValueError, ahrs.filters.Tilt, acc=self.accelerometers, mag=self.magnetometers, representation=\"some_representation\")\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-c7e6b0ff-ce3c-44d3-9128-8452172ef255",
+     "content": "[exit 0]\n0.4.0\n__init__.py\nangular.py\naqua.py\ncomplementary.py\ndavenport.py\nekf.py\nfamc.py\nfkf.py\nflae.py\nfourati.py\nfqa.py\nmadgwick.py\nmahony.py\noleq.py\nquest.py\nroleq.py\nsaam.py\ntilt.py\ntriad.py\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now I need to follow the delegation requirement: split work into 1 subtask and hand out with one spawn_agents call before editing code myself. The subtask should be the whole tilt.py change. Then I check merged result and fix leftovers.\n\nLet me write a detailed instruction subtask. The sub-agent works in its own copy; changes merged back.\n\nLet me craft precise instructions. The sub-agent can't delegate. It should modify only ahrs/filters/tilt.py, run tests.\n\nI'll spawn one sub-agent.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Reconnaissance done. Now delegating the single focused subtask as required.",
+     "type": "text"
+    },
+    {
+     "id": "call-5a22f380-1fc4-433a-94e0-9e9e540ebb1b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "subtasks": [
+       {
+        "title": "Fix Tilt angles representation to radians and expose self.angles",
+        "instructions": "You are working in a Python repo (your own copy). Run tests with `PYTHONPATH=src:. python -m pytest tests -q` and note the full counts before/after.\n\nSCOPE: you may ONLY edit the file `ahrs/filters/tilt.py`. Do NOT touch tests/ or any other file. Changes to tests are reverted.\n\nBACKGROUND (already diagnosed, do not re-litigate): `ahrs/utils/sensors.py::random_angpos` builds `sensors.ang_pos` as roll-pitch-yaw in RADIANS and feeds it to `QuaternionArray(rpy=...)`. But `ahrs/filters/tilt.py` returns the `representation='angles'` attitude in DEGREES (it multiplies by RAD2DEG in both `_compute_all` and `estimate`). Comparing radians to degrees makes RMSE ~15, so `tests/test_estimators.py::TestTilt::test_acc_only_return_angles` fails (threshold 0.5). Also `Tilt` has no `angles` attribute, so `tilt.angles` raises AttributeError. Converting current degrees output back to radians gives RMSE ~0.009. So the fix is: angles must be RADIANS.\n\nREQUIRED CHANGES in ahrs/filters/tilt.py:\n\n1. `Tilt._compute_all`: keep computing the roll/pitch/yaw `angles` array in radians internally (it already does). Store it as `self.angles` (M-by-3, radians) so it is always available after construction. For `representation == 'angles'`, return the radians array directly (remove the `* RAD2DEG`). Keep the quaternion (must still normalize) and rotmat branches working exactly as before.\n\n2. `Tilt.estimate`: the `representation='angles'` branch must return `np.array([ex, ey, ez])` in RADIANS (remove `* RAD2DEG`). Also make `estimate` consistent: it may expose the computed angles (e.g. set/return self.angles), but do not break its signature `estimate(self, acc, mag=None, representation='quaternion')` or its return contract (quaternion -> 4-vector, rotmat -> 3x3, angles -> 3-vector of radians).\n\n3. Add a public `angles` attribute: initialize `self.angles = None` in `__init__` BEFORE `_compute_all` is called, so it exists even when `acc is None`. Set it in `_compute_all`.\n\n4. Update the module/class/method docstrings in tilt.py that claim the angles are in degrees. Specifically: the class docstring (around line 195-226) has a note saying \"It will return the angles, in degrees\" and example output values that are degrees; the `estimate` docstring (around line 324-329) says \"as roll-pitch-yaw angles, in degrees\" and shows a degree example. Update prose to RADIANS. Where easy, update the example numbers to their radian equivalents. Keep the standard order Roll->Pitch->Yaw. Note yaw is zero without magnetometer data. Do not remove the `as_angles` mention in the module docstring. Do not gratuitously rewrite unrelated docstrings.\n\n5. Keep the deprecated `as_angles` kwarg working for backwards compatibility (read via kwargs and stored; do not remove it). Keep `_assert_representation` validation intact (TypeError for non-str, ValueError for bad value).\n\n6. The `from ..common.constants import RAD2DEG` import may become unused. If so, remove it to keep the file clean (but only if truly unused).\n\nVERIFY:\n- `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` fully green (the previously failing test must pass).\n- `PYTHONPATH=src:. python -m pytest tests -q` -> 172 passed (or at least no new failures).\n\nREPORT back: exact changes made, final test counts for both commands, and any concerns. Keep the change minimal and focused."
+       }
+      ]
+     },
+     "name": "spawn_agents",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-5a22f380-1fc4-433a-94e0-9e9e540ebb1b",
+     "content": "## e4:r.1.1: Fix Tilt angles representation to radians and expose self.angles\nEnded: end_turn\nReport:\nAll changes are in place and tests are green. Here's my report.\n\n## Summary\n\nAll changes were made only in `ahrs/filters/tilt.py`. No test files or other modules were touched.\n\n### Exact changes\n\n1. **Removed unused import** `from ..common.constants import RAD2DEG` (no longer referenced anywhere).\n\n2. **`Tilt.__init__`** \u2014 initializes `self.angles: np.ndarray = None` *before* `_compute_all()` is called, so the attribute always exists (even when `acc is None`). The deprecated `as_angles` kwarg and `_assert_representation` validation are untouched.\n\n3. **`Tilt._compute_all`**:\n   - The internal `angles` array stays in radians and is now stored as `self.angles` before returning.\n   - `representation == 'angles'` returns the radians array directly (dropped `* RAD2DEG`).\n   - The quaternion branch still normalizes (`Q / norm`), and the rotmat branch still returns `q2R(Q)` unchanged.\n   - The 1-D early-return path now populates `self.angles` (via `estimate(..., representation='angles')`) before delegating for quaternion/rotmat. Error behavior for zero/degenerate inputs is preserved.\n\n4. **`Tilt.estimate`** \u2014 signature and return contract unchanged. It now sets `self.angles = np.array([ex, ey, ez])` (radians) and the `representation == 'angles'` branch returns that array without `* RAD2DEG`. Quaternion \u2192 4-vector, rotmat \u2192 3\u00d73 as before.\n\n5. **Docstrings updated**:\n   - Class `Attributes` now documents `angles` (N-by-3, radians) and clarifies `Q` may hold radians for `representation='angles'`.\n   - The `.. note::` now says angles are in **radians**; the Roll\u2192Pitch\u2192Yaw order and \"yaw is zero without magnetometer data\" statements are kept.\n   - All degree example arrays (acc-only and acc+mag) converted to their radian equivalents.\n   - `estimate` docstring prose changed to \"in radians\" with the order noted; the example was corrected to `Tilt(representation='angles')` (the old `Tilt(as_angles=True)` example was misleading since `estimate` ignores `as_angles`) with radian values.\n   - `_compute_all` Returns description notes radians for the angles case.\n   - The module docstring's `as_angles` mention was intentionally left intact.\n\n### Test results\n- Before: `tests -q` \u2192 **1 failed, 171 passed**\n- `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` \u2192 **118 passed**\n- `PYTHONPATH=src:. python -m pytest tests -q` \u2192 **172 passed**\n\n### Verification notes / concerns\n- `rmse(sensors.ang_pos, tilt.angles)` is now ~0.0057 (well under the 0.5 threshold), and `tilt.Q == tilt.angles` when `representation='angles'`.\n- Confirmed `Tilt()` (no acc) yields `angles is None`; `Tilt(acc=[1,2,3])`, 2-D acc, and all three representations still produce correct shapes/values; `Tilt(as_angles=True)` still stores the flag; `TypeError`/`ValueError` validation paths still raise as expected.\n- Minor design note: calling `estimate` on a 3-vector now overwrites `self.angles` with the single-sample vector, which is consistent with `estimate`'s per-sample semantics but worth being aware of if someone holds a batch's `.angles` and then calls `estimate` on that same instance.\nMerged into your copy:\nahrs/filters/tilt.py | 52 +++++++++++++++++++++++++++++++---------------------\n 1 file changed, 31 insertions(+), 21 deletions(-)",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now let me inspect the merged result and verify tests myself.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-2767155c-4e6a-49e4-aa31-8b173490d0df",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/filters/tilt.py",
+      "start_line": 195,
+      "end_line": 300
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-805e5105-81ce-4aa0-a9e6-a8de7e888921",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q 2>&1 | tail -5 && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -5"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-2767155c-4e6a-49e4-aa31-8b173490d0df",
+     "content": "  195             [0.76936935, 0.60323746, -0.16540014, 0.12968487]])\n  196  \n  197      Originally, this estimation computes first the Roll-Pitch-Yaw angles and\n  198      then converts them to Quaternions. If we desire the angles instead, we set\n  199      it so in the parameters.\n  200  \n  201      >>> tilt = Tilt(acc_data, representation='angles')\n  202      >>> type(tilt.Q), tilt.Q.shape\n  203      (<class 'numpy.ndarray'>, (1000, 3))\n  204      >>> tilt.Q[:5]\n  205      array([[1.44420271e-05,  7.61256404e-08, 0.00000000e+00],\n  206             [1.74419971e-05,  1.46261254e-06, 0.00000000e+00],\n  207             [2.27631922e-05,  3.00548443e-06, 0.00000000e+00],\n  208             [2.79841698e-05,  1.48890730e-06, 0.00000000e+00],\n  209             [3.46376596e-05, -1.45687799e-06, 0.00000000e+00]])\n  210  \n  211      .. note::\n  212          It will return the angles, in radians, following the standard order\n  213          ``Roll->Pitch->Yaw``.\n  214  \n  215      The yaw angle is, expectedly, equal to zero, because the heading cannot be\n  216      estimated with the gravity acceleration only.\n  217  \n  218      For this reason, magnetometer data can be used to estimate the yaw. This is\n  219      also implemented and the magnetometer will be taken into account when given\n  220      as parameter.\n  221  \n  222      >>> tilt = Tilt(acc=acc_data, mag=mag_data, representation='angles')\n  223      >>> tilt.Q[:5]\n  224      array([[1.44420271e-05,  7.61256404e-08, -7.92994603e-04],\n  225             [1.74419971e-05,  1.46261254e-06, -7.90349533e-04],\n  226             [2.27631922e-05,  3.00548443e-06, -7.84273063e-04],\n  227             [2.79841698e-05,  1.48890730e-06, -7.75409243e-04],\n  228             [3.46376596e-05, -1.45687799e-06, -7.62589562e-04]])\n  229  \n  230      \"\"\"\n  231      def __init__(self, acc: np.ndarray = None, mag: np.ndarray = None, **kwargs):\n  232          self.acc: np.ndarray = acc\n  233          self.mag: np.ndarray = mag\n  234          self.representation: str = kwargs.get('representation', 'quaternion')\n  235          self.as_angles: bool = kwargs.get('as_angles', self.representation == 'angles') # Old parameter. Backwards compatiblity.\n  236          self.angles: np.ndarray = None\n  237          _assert_representation(self.representation)\n  238          if self.acc is not None:\n  239              self.Q = self._compute_all()\n  240  \n  241      def _compute_all(self) -> np.ndarray:\n  242          \"\"\"\n  243          Estimate the orientation given all data.\n  244  \n  245          Attributes ``acc`` and ``mag`` must contain data. It is assumed that\n  246          these attributes have the same shape (M, 3), where M is the number of\n  247          observations.\n  248  \n  249          The full estimation is vectorized, to avoid the use of a time-wasting\n  250          loop.\n  251  \n  252          Returns\n  253          -------\n  254          Q : numpy.ndarray\n  255              M-by-4 array with all estimated quaternions, where M is the number\n  256              of samples. It returns an M-by-3 array with the roll-pitch-yaw angles\n  257              (in radians) if ``representation`` is set to ``angles``, or\n  258              M-by-3-by-3 array if set to ``rotmat``.\n  259  \n  260          \"\"\"\n  261          _assert_numerical_iterable(self.acc, 'Gravitational acceleration vector')\n  262          self.acc = np.copy(self.acc)\n  263          if self.acc.ndim < 2:\n  264              self.angles = self.estimate(self.acc, self.mag, representation='angles')\n  265              if self.representation == 'angles':\n  266                  return self.angles\n  267              return self.estimate(self.acc, self.mag, self.representation)\n  268          # Normalization of 2D arrays\n  269          a = self.acc/np.linalg.norm(self.acc, axis=1)[:, None]\n  270          angles = np.zeros((len(a), 3))   # Allocation of angles array\n  271          # Estimate tilt angles\n  272          angles[:, 0] = np.arctan2(a[:, 1], a[:, 2])\n  273          angles[:, 1] = np.arctan2(-a[:, 0], np.sqrt(a[:, 1]**2 + a[:, 2]**2))\n  274          if self.mag is not None:\n  275              _assert_numerical_iterable(self.mag, 'Geomagnetic field vector')\n  276              # Estimate heading angle\n  277              m = self.mag/np.linalg.norm(self.mag, axis=1)[:, None]\n  278              my2 = m[:, 2]*np.sin(angles[:, 0]) - m[:, 1]*np.cos(angles[:, 0])\n  279              mz2 = m[:, 1]*np.sin(angles[:, 0]) + m[:, 2]*np.cos(angles[:, 0])\n  280              mx3 = m[:, 0]*np.cos(angles[:, 1]) + mz2*np.sin(angles[:, 1])\n  281              angles[:, 2] = np.arctan2(my2, mx3)\n  282          # Keep the estimated angles (radians) available in the attribute `angles`\n  283          self.angles = angles\n  284          # Return angles in radians\n  285          if self.representation == 'angles':\n  286              return angles\n  287          # RPY to Quaternion\n  288          cp = np.cos(0.5*angles[:, 1])\n  289          sp = np.sin(0.5*angles[:, 1])\n  290          cr = np.cos(0.5*angles[:, 0])\n  291          sr = np.sin(0.5*angles[:, 0])\n  292          cy = np.cos(0.5*angles[:, 2])\n  293          sy = np.sin(0.5*angles[:, 2])\n  294          Q = np.zeros((len(self.acc), 4))\n  295          Q[:, 0] = cy*cp*cr + sy*sp*sr\n  296          Q[:, 1] = cy*cp*sr - sy*sp*cr\n  297          Q[:, 2] = sy*cp*sr + cy*sp*cr\n  298          Q[:, 3] = sy*cp*cr - cy*sp*sr\n  299          if self.representation == 'quaternion':\n  300              return Q/np.linalg.norm(Q, axis=1)[:, None]",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-805e5105-81ce-4aa0-a9e6-a8de7e888921",
+     "content": "[exit 0]\n  /workspace/repo/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n118 passed, 1 warning in 3.02s\n  /workspace/repo/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n172 passed, 1 warning in 3.24s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Tests pass: 172 passed. Let me check the rest of the file (estimate docstring, end) and the class Attributes docs, plus confirm no leftover degree mentions.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-0fa1fcd6-8bcf-4f9f-814d-a68831763a09",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && grep -n -i \"degree\\|RAD2DEG\\|radian\" ahrs/filters/tilt.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-f3da788b-2d92-43a5-af45-ab2879c5fc40",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/filters/tilt.py",
+      "start_line": 140,
+      "end_line": 195
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-0fa1fcd6-8bcf-4f9f-814d-a68831763a09",
+     "content": "[exit 0]\n150:        radians, when ``representation`` is set to ``'angles'``).\n152:        N-by-3 array with the estimated Roll-Pitch-Yaw angles, in radians.\n212:        It will return the angles, in radians, following the standard order\n257:            (in radians) if ``representation`` is set to ``angles``, or\n282:        # Keep the estimated angles (radians) available in the attribute `angles`\n284:        # Return angles in radians\n334:        radians, following the standard order ``Roll->Pitch->Yaw``.\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-f3da788b-2d92-43a5-af45-ab2879c5fc40",
+     "content": "  140          ``'rotmat'``.\n  141  \n  142      Attributes\n  143      ----------\n  144      acc : numpy.ndarray\n  145          N-by-3 array with N tri-axial accelerometer samples.\n  146      mag : numpy.ndarray\n  147          N-by-3 array with N tri-axial magnetometer samples.\n  148      Q : numpy.ndarray, default: None\n  149          N-by-4 or N-by-3 array with N quaternions (or roll-pitch-yaw angles, in\n  150          radians, when ``representation`` is set to ``'angles'``).\n  151      angles : numpy.ndarray, default: None\n  152          N-by-3 array with the estimated Roll-Pitch-Yaw angles, in radians.\n  153  \n  154      Raises\n  155      ------\n  156      ValueError\n  157          When shape of input arrays are not (3,) or (N, 3).\n  158  \n  159      Examples\n  160      --------\n  161      Assuming we have 3-axis accelerometer data in N-by-3 arrays, we can simply\n  162      give these samples to the constructor. The tilt estimation works solely\n  163      with accelerometer samples.\n  164  \n  165      >>> from ahrs.filters import Tilt\n  166      >>> tilt = Tilt(acc_data)\n  167  \n  168      The estimated quaternions are saved in the attribute ``Q``.\n  169  \n  170      >>> tilt.Q\n  171      array([[0.76901856, 0.60247641, -0.16815772, 0.13174072],\n  172             [0.77310283, 0.59724644, -0.16900433, 0.1305612 ],\n  173             [0.7735134,  0.59644005, -0.1697294,  0.1308748 ],\n  174             ...,\n  175             [0.7800751,  0.59908629, -0.14315079, 0.10993772],\n  176             [0.77916118, 0.59945374, -0.14520157, 0.11171197],\n  177             [0.77038613, 0.61061868, -0.14375869, 0.11394512]])\n  178      >>> tilt.Q.shape\n  179      (1000, 4)\n  180  \n  181      If we desire to estimate each sample independently, we call the\n  182      corresponding method with each sample individually.\n  183  \n  184      >>> tilt = Tilt()\n  185      >>> num_samples = len(acc_data)\n  186      >>> Q = np.zeros((num_samples, 4))  # Allocate quaternions array\n  187      >>> for t in range(num_samples):\n  188      ...     Q[t] = tilt.estimate(acc_data[t])\n  189      ...\n  190      >>> tilt.Q[:5]\n  191      array([[0.76901856, 0.60247641, -0.16815772, 0.13174072],\n  192             [0.77310283, 0.59724644, -0.16900433, 0.1305612 ],\n  193             [0.7735134,  0.59644005, -0.1697294,  0.1308748 ],\n  194             [0.77294791, 0.59913005, -0.16502363, 0.12791369],\n  195             [0.76936935, 0.60323746, -0.16540014, 0.12968487]])",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Everything looks good. Let me also verify the estimate docstring end and the estimate method.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-87892952-11d9-4c98-9457-0b81a38b675c",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/filters/tilt.py",
+      "start_line": 300
+     },
+     "name": "read_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-87892952-11d9-4c98-9457-0b81a38b675c",
+     "content": "  300              return Q/np.linalg.norm(Q, axis=1)[:, None]\n  301          return q2R(Q)\n  302  \n  303      def estimate(self, acc: np.ndarray, mag: np.ndarray = None, representation: str = 'quaternion') -> np.ndarray:\n  304          \"\"\"\n  305          Estimate the quaternion from the tilting read by an orthogonal\n  306          tri-axial array of accelerometers.\n  307  \n  308          The orientation of the roll and pitch angles is estimated using the\n  309          measurements of the accelerometers, and finally converted to a\n  310          quaternion representation according to [WikiConversions]_\n  311  \n  312          Parameters\n  313          ----------\n  314          acc : numpy.ndarray\n  315              Sample of tri-axial Accelerometer in m/s^2.\n  316          mag : numpy.ndarray, default: None\n  317              N-by-3 array with measurements of magnetic field in mT.\n  318  \n  319          Returns\n  320          -------\n  321          q : numpy.ndarray\n  322              Estimated attitude.\n  323  \n  324          Examples\n  325          --------\n  326          >>> acc_data = np.array([4.098297, 8.663757, 2.1355896])\n  327          >>> mag_data = np.array([-28.71550512, -25.92743566, 4.75683931])\n  328          >>> from ahrs.filters import Tilt\n  329          >>> tilt = Tilt()\n  330          >>> tilt.estimate(acc=acc_data, mag=mag_data)   # Estimate attitude as quaternion\n  331          array([0.09867706 0.33683592 0.52706394 0.77395607])\n  332  \n  333          Optionally, the attitude can be retrieved as roll-pitch-yaw angles, in\n  334          radians, following the standard order ``Roll->Pitch->Yaw``.\n  335  \n  336          >>> tilt = Tilt(representation='angles')\n  337          >>> tilt.estimate(acc=acc_data, mag=mag_data)\n  338          array([ 1.32911737, -0.43055385,  2.5486405 ])\n  339  \n  340          \"\"\"\n  341          _assert_representation(representation)\n  342          _assert_numerical_iterable(acc, 'Gravitational acceleration vector')\n  343          acc = np.copy(acc)\n  344          a_norm = np.linalg.norm(acc)\n  345          if not a_norm > 0:\n  346              raise ValueError(\"Gravitational acceleration must be non-zero\")\n  347          ax, ay, az = acc/a_norm\n  348          ### Tilt from Accelerometer\n  349          ex = np.arctan2( ay, az)                        # Roll\n  350          ey = np.arctan2(-ax, np.sqrt(ay**2 + az**2))    # Pitch\n  351          ez = 0.0                                        # Yaw\n  352          if mag is not None:\n  353              _assert_numerical_iterable(mag, 'Geomagnetic field vector')\n  354              if not(np.linalg.norm(mag) > 0):\n  355                  raise ValueError(\"Magnetic field must be non-zero\")\n  356              mx, my, mz = mag/np.linalg.norm(mag)\n  357              # Get tilted reference frame\n  358              by = my*np.cos(ex) - mz*np.sin(ex)\n  359              bx = mx*np.cos(ey) + np.sin(ey)*(my*np.sin(ex) + mz*np.cos(ex))\n  360              ez = np.arctan2(-by, bx)\n  361          self.angles = np.array([ex, ey, ez])\n  362          if representation == 'angles':\n  363              return self.angles\n  364          #### Euler to Quaternion\n  365          cp = np.cos(0.5*ey)\n  366          sp = np.sin(0.5*ey)\n  367          cr = np.cos(0.5*ex)\n  368          sr = np.sin(0.5*ex)\n  369          cy = np.cos(0.5*ez)\n  370          sy = np.sin(0.5*ez)\n  371          q = np.zeros(4)\n  372          q[0] = cy*cp*cr + sy*sp*sr\n  373          q[1] = cy*cp*sr - sy*sp*cr\n  374          q[2] = sy*cp*sr + cy*sp*cr\n  375          q[3] = sy*cp*cr - cy*sp*sr\n  376          if representation == 'quaternion':\n  377              return q/np.linalg.norm(q)\n  378          return q2R(q)",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "All requirements met:\n1. `_compute_all` stores self.angles radians, returns radians for 'angles', quaternion normalizes, rotmat works. The 1-D early return path: sets self.angles via estimate with representation='angles', then if representation is angles returns self.angles, else calls estimate with the representation. That calls estimate twice, which is minor inefficiency but fine. Actually it sets self.angles correctly. Note that estimate with representation='quaternion' also sets self.angles, consistent.\n2. estimate angles branch returns radians. \u2713\n3. self.angles = None in __init__ before _compute_all. \u2713\n4. docstrings updated to radians, examples converted. \u2713\n5. as_angles kept, _assert_representation intact. \u2713\n\nVerify example numbers: are the class example radian values correct? 8.27467200e-04 degrees? Wait old value was 8.27467200e-04 in \"degrees\"? Hmm, the old docstring said degrees but values like 8.27e-4 look tiny for degrees. Actually converting: 8.27467200e-04 degrees * pi/180 = 1.4442e-5, which matches new value. Interesting - the old example values were actually already small, suggesting they might have been radian-ish? Wait old was 8.27e-4 and claimed degrees. 8.27e-4 degrees is absurdly small. But regardless, new value = old*pi/180. Hmm, but the actual radian value should be equal to old degrees value only if old Q was degrees. If old returned degrees, the actual degrees value would be 0.0474... Let me just verify the docs numbers are plausible. The agent claims it verified.\n\nActually wait: old example in docstring was 8.27467200e-04 for roll in \"degrees\". If the code returned degrees, the true roll was 8.27e-4 degrees = 1.44e-5 rad. New doc says 1.44e-5 rad. That's consistent with converting. Fine.\n\nBut hold on, the estimate docstring old value was array([ 76.15281566 -24.66891862 146.02634429]) degrees. New: [1.32911737, -0.43055385, 2.5486405]. 76.1528 degrees = 1.32912 rad \u2713. -24.6689 deg = -0.43055 rad \u2713. 146.026 deg = 2.54864 rad \u2713. Great.\n\nLet me quickly verify the class example actual output matches? Not necessary; it's just docs but let me sanity-check that tilt.Q[:5] for angles representation roughly equals 1.44e-5. Let me quickly compute with sensors to ensure docs example numbers align with code output. Actually the docstring examples reference `acc_data` which isn't defined in the doctest context; doctests may not run. Fine.\n\nOne concern: the check \"Q : numpy.ndarray, default: None N-by-4 or N-by-3 array with N quaternions\". Actually Q is M-by-4 for quaternion, M-by-3 for angles, M-by-3-by-3 for rotmat. The docstring originally already said that. It's slightly inaccurate but pre-existing. Not in scope.\n\nAlso the class Attributes entry for `angles` says \"N-by-3 array\". Fine.\n\nNow let me confirm the previously failing test passes explicitly and overall 172 passed. Already did: 172 passed. And test_estimators 118 passed.\n\nLet me also run a quick bit of verification of example numbers and the radians behavior to be safe.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Verifying the final merged result behaves correctly and the new `angles` attribute is consistent:",
+     "type": "text"
+    },
+    {
+     "id": "call-10e3c29a-32a8-48f3-8151-ba3351018c15",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python - <<'EOF'\nimport numpy as np, ahrs\nfrom ahrs.filters import Tilt\n\n# attribute exists with no acc\nt = Tilt()\nprint(\"angles (no acc):\", t.angles, \"| as_angles:\", t.as_angles)\n\n# degrees-free check\nsensors = ahrs.Sensors(num_samples=1000, in_degrees=False, yaw=0.0, span=(-np.pi/2, np.pi/2))\ntilt = ahrs.filters.Tilt(acc=sensors.accelerometers, representation='angles')\nprint(\"rmse Q     :\", np.nanmean(ahrs.utils.metrics.rmse(sensors.ang_pos, tilt.Q)))\nprint(\"rmse angles:\", np.nanmean(ahrs.utils.metrics.rmse(sensors.ang_pos, tilt.angles)))\nprint(\"Q==angles  :\", np.allclose(tilt.Q, tilt.angles))\n\n# quaternion branch unchanged / normalized\ntq = ahrs.filters.Tilt(acc=sensors.accelerometers)\nprint(\"quat norms :\", np.allclose(np.linalg.norm(tq.Q, axis=1), 1.0))\n\n# rotmat branch\ntr = ahrs.filters.Tilt(acc=sensors.accelerometers, representation='rotmat')\nprint(\"rotmat shp :\", tr.Q.shape)\n\n# example doc value for estimate\nacc_data = np.array([4.098297, 8.663757, 2.1355896])\nmag_data = np.array([-28.71550512, -25.92743566, 4.75683931])\nprint(\"estimate angles:\", Tilt().estimate(acc=acc_data, mag=mag_data, representation='angles'))\nEOF"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-10e3c29a-32a8-48f3-8151-ba3351018c15",
+     "content": "[exit 0]\nangles (no acc): None | as_angles: False\nrmse Q     : 0.008809798541509107\nrmse angles: 0.008809798541509107\nQ==angles  : True\nquat norms : True\nrotmat shp : (1000, 3, 3)\nestimate angles: [ 1.32911737 -0.43055385  2.5486405 ]\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Everything works. Final answer report.\n\nTest counts: test_estimators 118 passed; full suite 172 passed.\n\nNote: I should verify `git diff` only touches tilt.py.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-06c4f731-4834-4c74-bf78-d8defdb97085",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && git status --short && echo \"---\" && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-06c4f731-4834-4c74-bf78-d8defdb97085",
+     "content": "[exit 0]\n---\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Hmm, git status shows nothing? That means changes were maybe already committed by the harness merge? Wait, git status --short empty and git diff --stat empty. But we read the file with changes. Let me check git log.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-a63cfebf-3797-487c-a788-f02d75abb3af",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && git log --oneline -3 && grep -n \"Return angles in radians\" ahrs/filters/tilt.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-a63cfebf-3797-487c-a788-f02d75abb3af",
+     "content": "[exit 0]\nf7b65c0 merge agents/e4_r.1.1\n5fd0546 e4:r.1.1: edit_file\n25fa5f0 e4:r.1.1: edit_file\n284:        # Return angles in radians\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Work complete. Only `ahrs/filters/tilt.py` was modified (the delegation merged it, so the tree is clean), and the full suite is green.\n\n## What changed\nAll changes are confined to `ahrs/filters/tilt.py`:\n\n1. **Radians for `representation='angles'`**\n   - `_compute_all` keeps computing roll/pitch/yaw internally in radians and now returns that array directly for `'angles'` (removed `* RAD2DEG`).\n   - `estimate`'s `'angles'` branch now returns `np.array([ex, ey, ez])` in radians (removed `* RAD2DEG`).\n\n2. **New public `angles` attribute**\n   - `__init__` initializes `self.angles = None` before `_compute_all()` runs, so it always exists (e.g. `Tilt().angles is None`).\n   - `_compute_all` stores the M-by-3 radians array in `self.angles`; the 1-D early-return path populates it too.\n   - `estimate` sets `self.angles` (single-sample 3-vector), keeping its signature and return contract unchanged (quaternion \u2192 4-vector, rotmat \u2192 3\u00d73, angles \u2192 3-vector radians).\n\n3. **Preserved behavior**\n   - Quaternion branch still normalizes; rotmat branch still returns `q2R(Q)`.\n   - Deprecated `as_angles` kwarg still read from `kwargs` and stored.\n   - `_assert_representation` validation (TypeError/ValueError) intact.\n   - Removed the now-unused `RAD2DEG` import.\n\n4. **Docs updated to state RADIANS**\n   - Class `Attributes`, the `.. note::`, `_compute_all` Returns, and `estimate` prose now say radians and keep the Roll\u2192Pitch\u2192Yaw order and the \"yaw is zero without magnetometer\" note.\n   - Degree example arrays converted to their radian equivalents; the `estimate` example was made consistent with the code (`Tilt(representation='angles')`, radians).\n\n## Verification\n- `PYTHONPATH=src:. python -m pytest tests/test_estimators.py -q` \u2192 **118 passed**\n- `PYTHONPATH=src:. python -m pytest tests -q` \u2192 **172 passed** (was 1 failed, 171 passed)\n- Extra checks: `rmse(sensors.ang_pos, tilt.Q)` and `rmse(..., tilt.angles)` both \u2248 0.0088 (\u226a 0.5); `tilt.Q == tilt.angles` for the angles representation; quaternion rows unit-norm; rotmat shape `(1000, 3, 3)`; `estimate` example matches the documented radians; `Tilt().angles is None`.\n\n## Concerns\nNone blocking. One minor semantic note (also flagged by the sub-agent): calling `estimate` on an instance overwrites `self.angles` with the single-sample vector \u2014 consistent with `estimate`'s per-sample contract, but worth knowing if someone holds a batch's `.angles` and then calls `estimate` on the same instance.",
+     "type": "text"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,593 @@
+{
+ "agent": "e18:r.1",
+ "parent": "e18:r",
+ "depth": 1,
+ "system": "You are a software engineering agent maintaining a Python repository.\nYour agent id: AGENT_ID=e18:r.1\nRepository root (your working copy): /workspace/repo\nRun tests with: PYTHONPATH=src:. python -m pytest tests -q\nRules:\n- Do not modify anything under tests/. Changes there are reverted automatically.\n- Make focused, high-quality changes that keep the code easy to change later.\n- When you are done, reply with a short report of what you changed and why. Do not call tools in that final reply.\nDelegation: you may use spawn_agents to hand subtasks to sub-agents when that helps.\nYour sub-agents cannot delegate further. You can start at most 4 sub-agent(s), in one spawn_agents call.",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Repository: /workspace/repo (Python package `ahrs`). Run tests with `PYTHONPATH=src:. python -m pytest tests -q`.\n\nCONTEXT / ROOT CAUSE (already established, trust it):\n- `tests/test_estimators.py::TestAngular::test_estimation`, `::test_estimation_method_closed`, and `::test_estimation_method_series` fail.\n- All three do: `self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), 0.5)` where `orientation = AngularRate(..., representation='angles').W`.\n- `self.reference_angular_positions = ahrs.QuaternionArray(SENSOR_DATA.quaternions).to_angles()` (shape (1000,3)).\n- The estimator output is correct (qad ~0.125, chordal ~0.18, both pass). The angle comparison fails only because `ahrs.utils.metrics.euclidean` currently returns a single Frobenius norm over the whole (1000,3) array, and because Euler angles are 2*pi-periodic so element differences of ~2*pi appear at branch cuts.\n- The metric docstring says its range is [0, pi*sqrt(3)], which is only true for per-sample angle distances with wrap-around. So the metric is intended for angles.\n\nTASK (only edit `ahrs/utils/metrics.py`, function `euclidean`):\n1. Keep behaviour identical for 1-D inputs: `euclidean(np.zeros(3), np.ones(3)) == sqrt(3)`, `euclidean(np.ones(3), -np.ones(3)) == 2*sqrt(3)`, `euclidean([1,2,3],[4,5,6]) == 5.196152422706632`, mismatch raises ValueError, and non-negative. `tests/test_metrics.py::TestEuclidean` must still pass.\n2. For inputs with ndim > 1 return the distance PER SAMPLE (norm over the last axis) by default (i.e. default `axis=-1` when the caller does not pass `axis`). Explicit `axis=`/norm kwargs must still be honoured.\n3. Make the comparison 2*pi-periodic so angular wrap-around is handled: compute the per-element absolute difference and wrap it into [0, pi] (e.g. `d = np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)`), then apply `np.linalg.norm(d, **kwargs)`. This must leave the 1-D test values above unchanged.\n4. Update the docstring so it accurately describes: per-sample distance for multi-dimensional inputs, the angular wrap-around, and the [0, pi*sqrt(3)] range.\n5. Verify: `PYTHONPATH=src:. python -m pytest tests/test_metrics.py tests/test_estimators.py -q` -> all pass (the 3 previously failing TestAngular tests now pass; 245 passed). Also run the full suite `PYTHONPATH=src:. python -m pytest tests -q` and confirm no regressions.\n\nDo NOT edit anything under tests/. Do NOT edit ahrs/filters/angular.py (another agent owns it). Report the exact final code of `euclidean` and the test results."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "I'll start by exploring the repository and the relevant files.",
+     "type": "text"
+    },
+    {
+     "id": "call-2d549fdc-8594-4f0c-9797-050005e832e5",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && cat ahrs/utils/metrics.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-46f29129-7389-4314-badb-c503a8b3fdf4",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && cat tests/test_metrics.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-2d549fdc-8594-4f0c-9797-050005e832e5",
+     "content": "[exit 0]\n# -*- coding: utf-8 -*-\n\"\"\"\nCommon metrics used in 3D Orientation representations.\n\nReferences\n----------\n.. [Huynh] Huynh, D.Q. Metrics for 3D Rotations: Comparison and Analysis. J\n    Math Imaging Vis 35, 155-164 (2009).\n.. [Kuffner] Kuffner, J.J. Effective Sampling and Distance Metrics for 3D Rigid\n    Body Path Planning. IEEE International Conference on Robotics and\n    Automation (ICRA 2004)\n.. [Hartley] R. Hartley, J. Trumpf, Y. Dai, H. Li. Rotation Averaging.\n    International Journal of Computer Vision. Volume 101, Number 2. 2013.\n\n\"\"\"\n\nimport numpy as np\nfrom ..common.dcm import DCM\nfrom typing import Union\n\ndef _rotations_guard_clauses(R1: Union[list, np.ndarray], R2: Union[list, np.ndarray]) -> None:\n    \"\"\"\n    Checks validity of rotation matrices.\n\n    Raises\n    ------\n    TypeError\n        If the rotation matrices are not valid types.\n    ValueError\n        If the rotation matrices are not valid shapes.\n\n    \"\"\"\n    for label, rotation_matrix in zip(['R1', 'R2'], [R1, R2]):\n        if not isinstance(rotation_matrix, (list, np.ndarray)):\n            raise TypeError(f\"{label} must be an array. Got {type(rotation_matrix)}\")\n    r1, r2 = np.copy(R1), np.copy(R2)\n    for rotation_matrix in [r1, r2]:\n        if rotation_matrix.shape[-2:] != (3, 3):\n            raise ValueError(f\"Rotation matrices must be of shape (N, 3, 3) or (3, 3). Got {rotation_matrix.shape}.\")\n    r1_shape, r2_shape = r1.shape, r2.shape\n    if r1_shape != r2_shape:\n        raise ValueError(f\"Cannot compare R1 of shape {r1_shape} and R2 of shape {r2_shape}.\")\n\ndef _quaternions_guard_clauses(q1: Union[list, np.ndarray], q2: Union[list, np.ndarray]) -> None:\n    \"\"\"\n    Checks validity of quaternions.\n\n    Raises\n    ------\n    TypeError\n        If the quaternions are not valid types.\n    ValueError\n        If the quaternions are not valid shapes.\n\n    \"\"\"\n    for label, quaternion in zip(['q1', 'q2'], [q1, q2]):\n        if not isinstance(quaternion, (list, np.ndarray)):\n            raise TypeError(f\"{label} must be an array. Got {type(quaternion)}\")\n    q1, q2 = np.copy(q1), np.copy(q2)\n    for quaternion in [q1, q2]:\n        if quaternion.shape[-1] != 4:\n            raise ValueError(f\"Quaternions must be of shape (N, 4) or (4,). Got {quaternion.shape}.\")\n    if q1.shape != q2.shape:\n        raise ValueError(f\"Cannot compare q1 of shape {q1.shape} and q2 of shape {q2.shape}\")\n\ndef euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> float:\n    \"\"\"\n    Euclidean distance between two arrays as described in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n\n    Accepts the same parameters as the function ``numpy.linalg.norm()``.\n\n    This metric gives values in the range [0, :math:`\\\\pi\\\\sqrt{3}`]\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n    mode : str\n        Mode of distance computation.\n\n    Return\n    ------\n    d : float\n        Distance or difference between arrays.\n\n    Examples\n    --------\n    >>> import numpy as np\n    >>> from ahrs.utils.metrics import euclidean\n    >>> num_samples = 5\n    >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n    >>> noisy = angles + np.random.randn(num_samples, 3)\n    >>> euclidean(angles, noisy)\n    2.585672169476804\n    >>> euclidean(angles, noisy, axis=0)\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(angles, noisy, axis=1)     # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    return np.linalg.norm(x-y, **kwargs)\n\ndef chordal(R1: np.ndarray, R2: np.ndarray) -> Union[float, np.ndarray]:\n    \"\"\"\n    Chordal Distance\n\n    The chordal distance between two rotations :math:`\\\\mathbf{R}_1` and\n    :math:`\\\\mathbf{R}_2` in SO(3) is the Euclidean distance between them in\n    the embedding space :math:`\\\\mathbb{R}^{3\\\\times 3}=\\\\mathbb{R}^9`\n    [Hartley]_:\n\n    .. math::\n        d(\\\\mathbf{R}_1, \\\\mathbf{R}_2) = \\\\|\\\\mathbf{R}_1-\\\\mathbf{R}_2\\\\|_F\n\n    where :math:`\\\\|\\\\mathbf{X}\\\\|_F` represents the Frobenius norm of the\n    matrix :math:`\\\\mathbf{X}`.\n\n    The error lies within: [0, :math:`2\\\\sqrt{3}`]\n\n    Parameters\n    ----------\n    R1 : numpy.ndarray\n        3-by-3 rotation matrix.\n    R2 : numpy.ndarray\n        3-by-3 rotation matrix.\n\n    Returns\n    -------\n    d : float or numpy.ndarray\n        Chordal distance between matrices.\n\n    Examples\n    --------\n    >>> import ahrs\n    >>> R1 = ahrs.DCM(rpy=[0.0, 0.0, 0.0])\n    >>> R2 = ahrs.DCM(rpy=[90.0, 90.0, 90.0])\n    >>> ahrs.utils.chordal(R1, R2)\n    2.0\n    >>> R1 = ahrs.DCM(rpy=[10.0, -20.0, 30.0])\n    >>> R2 = ahrs.DCM(rpy=[-10.0, 20.0, -30.0])\n    >>> ahrs.utils.chordal(R1, R2)\n    1.6916338074634352\n\n    \"\"\"\n    _rotations_guard_clauses(R1, R2)\n    R1, R2 = np.copy(R1), np.copy(R2)\n    if R1.ndim < 3:\n        return np.linalg.norm(R1-R2, 'fro')\n    return np.array([np.linalg.norm(r1-r2, 'fro') for r1, r2 in zip(R1, R2)])\n\ndef identity_deviation(R1: np.ndarray, R2: np.ndarray) -> float:\n    \"\"\"\n    Deviation from Identity Matrix as defined in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{R}_1, \\\\mathbf{R}_2) = \\\\|\\\\mathbf{I}-\\\\mathbf{R}_1\\\\mathbf{R}_2^T\\\\|_F\n\n    where :math:`\\\\|\\\\mathbf{X}\\\\|_F` represents the Frobenius norm of the\n    matrix :math:`\\\\mathbf{X}`.\n\n    The error lies within: [0, :math:`2\\\\sqrt{3}`]\n\n    Parameters\n    ----------\n    R1 : numpy.ndarray\n        3-by-3 rotation matrix.\n    R2 : numpy.ndarray\n        3-by-3 rotation matrix.\n\n    Returns\n    -------\n    d : float\n        Deviation from identity matrix.\n\n    Examples\n    --------\n    >>> import ahrs\n    >>> R1 = ahrs.DCM(rpy=[0.0, 0.0, 0.0])\n    >>> R2 = ahrs.DCM(rpy=[90.0, 90.0, 90.0])\n    >>> ahrs.utils.identity_deviation\n... [6753 chars truncated] ...\n-\n    .. [Thibaud] Thibaud Michel, Pierre Genev\u00e8s, Hassen Fourati, Nabil Laya\u00efda.\n      On Attitude Estimation with Smartphones. IEEE International Conference on\n      Pervasive Computing and Communications, Mar 2017, Kona, United States.\n      \u27e8hal-01376745v2\u27e9\n    \"\"\"\n    _quaternions_guard_clauses(q1, q2)\n    q1, q2 = np.copy(q1), np.copy(q2)\n    if q1.ndim == 1:\n        q1 /= np.linalg.norm(q1)\n        q2 /= np.linalg.norm(q2)\n        if np.allclose(q1, q2) or np.allclose(-q1, q2):\n            return 0.0\n        return np.arccos(2.0*(q1@q2)**2-1.0)\n    q1 /= np.linalg.norm(q1, axis=1)[:, None]\n    q2 /= np.linalg.norm(q2, axis=1)[:, None]\n    return np.arccos(np.clip(2.0*np.nansum(q1*q2, axis=1)**2-1.0, -1.0, 1.0))\n\ndef rmse(x: np.ndarray, y: np.ndarray):\n    \"\"\"\n    Root Mean Squared Error\n\n    It is computed as:\n\n    .. math::\n\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{\\\\frac{1}{N}\\\\sum_{i=1}^N (x_i-y_i)^2}\n\n    where :math:`N` is the number of elements in :math:`\\\\mathbf{x}` and\n    :math:`\\\\mathbf{y}`.\n\n    If :math:`\\\\mathbf{x}` and :math:`\\\\mathbf{y}` are :math:`M \\\\times N`\n    matrices, then the RMSE is computed for each row, yielding a vector of\n    length :math:`M`.\n\n    Parameters\n    ----------\n    x : numpy.ndarray\n        First set of values to compare.\n    y : numpy.ndarray\n        Second set of values to compare.\n\n    Returns\n    -------\n    d : float\n        Root mean squared error between given values.\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.ndim > 1:\n        return np.sqrt(np.nanmean((x-y)**2, axis=1))\n    return np.sqrt(np.nanmean((x-y)**2))\n\ndef rmse_matrices(A: np.ndarray, B: np.ndarray, element_wise: bool = False) -> np.ndarray:\n    \"\"\"\n    Root Mean Square Error between two arrays (matrices)\n\n    Parameters\n    ----------\n    A : np.ndarray\n        First M-by-N matrix or array of k M-by-N matrices.\n    B : np.ndarray\n        Second M-by-N matrix or array of k M-by-N matrices.\n    element_wise : bool, default: False\n        If True, calculate RMSE element-wise, and return an M-by-N array of\n        RMSEs.\n\n    Returns\n    -------\n    rmse : float or np.ndarray\n        Root Mean Square Error between the two matrices, or array of k RMSEs\n        between the two arrays of matrices.\n\n    Raises\n    ------\n    ValueError\n        If the comparing arrays do not have the same shape.\n\n    Notes\n    -----\n    If the input arrays are 2-dimensional matrices, the RMSE is calculated as:\n\n    .. math::\n        RMSE = \\\\sqrt{\\\\frac{1}{MN}\\\\sum_{i=1}^{M}\\\\sum_{j=1}^{N}(A_{ij} - B_{ij})^2}\n\n    If the input arrays are arrays of 2-dimensional matrices (3-dimensional\n    array), the RMSE is calculated as:\n\n    .. math::\n        RMSE = \\\\sqrt{\\\\frac{1}{k}\\\\sum_{l=1}^{k}\\\\frac{1}{MN}\\\\sum_{i=1}^{M}\\\\sum_{j=1}^{N}(A_{ij}^{(l)} - B_{ij}^{(l)})^2}\n\n    where :math:`k` is the number of matrices in the arrays.\n\n    If the option ``element_wise`` is set to ``True``, the RMSE is calculated\n    element-wise, and an M-by-N array of RMSEs is returned. The following calls\n    are equivalent:\n\n    .. code-block:: python\n\n        rmse = rmse_matrices(A, B, element_wise=True)\n        rmse = np.sqrt(np.nanmean((A-B)**2, axis=0))\n\n    If the inputs are arrays of matrices (3-dimensional arrays), its call is\n    also equivalent to:\n\n    .. code-block:: python\n\n        rmse = np.zeros_like(A[0])\n        for i in range(A.shape[1]):\n            for j in range(A.shape[2]):\n                rmse[i, j] = np.sqrt(np.nanmean((A[:, i, j]-B[:, i, j])**2))\n\n    If the inputs are 2-dimensional matrices, the following calls would return\n    the same result:\n\n    .. code-block:: python\n\n        rmse_matrices(A, B)\n        rmse_matrices(A, B, element_wise=False)\n        rmse_matrices(A, B, element_wise=True)\n\n    Examples\n    --------\n    .. code-block:: python\n\n        >>> C = np.random.random((4, 3, 2))     # Array of four 3-by-2 matrices\n        >>> C.view()\n        array([[[0.2816407 , 0.30850589],\n                [0.44618209, 0.33081522],\n                [0.7994625 , 0.07377569]],\n\n               [[0.35549399, 0.47050713],\n                [0.94168683, 0.50388058],\n                [0.70023837, 0.77216167]],\n\n               [[0.79897129, 0.28555452],\n                [0.892488  , 0.71476669],\n                [0.19071524, 0.4123666 ]],\n\n               [[0.86301978, 0.14686002],\n                [0.98784823, 0.26129908],\n                [0.46982206, 0.88037599]]])\n        >>> D = np.random.random((4, 3, 2))     # Array of four 3-by-2 matrices\n        >>> D.view()\n        array([[[0.71560918, 0.34100321],\n                [0.92518341, 0.50741267],\n                [0.30730944, 0.19173378]],\n\n               [[0.31846657, 0.08578454],\n                [0.62643489, 0.84014104],\n                [0.7111152 , 0.95428613]],\n\n               [[0.8101591 , 0.9584096 ],\n                [0.91118705, 0.71203119],\n                [0.58217189, 0.45598271]],\n\n               [[0.79837603, 0.09954558],\n                [0.26532781, 0.55711476],\n                [0.03909648, 0.10787888]]])\n        >>> rmse_matrices(C[0], D[0])       # RMSE between first matrices\n        0.3430603410873006\n        >>> rmse_matrices(C, D)             # RMSE between each of the four matrices\n        array([0.34306034, 0.25662067, 0.31842239, 0.48274156])\n        >>> rmse_matrices(C, D, element_wise=True)  # RMSE element-wise along first dimension\n        array([[0.22022923, 0.3886001 ],\n               [0.46130561, 0.2407136 ],\n               [0.38114819, 0.40178899]])\n        >>> rmse_matrices(C[0], D[0], element_wise=True)\n        0.3430603410873006\n        >>> rmse_matrices(C[0], D[0])\n        0.3430603410873006\n    \"\"\"\n    A = np.copy(A)\n    B = np.copy(B)\n    if A.shape != B.shape:\n        raise ValueError(\"Both arrays must have the same shape.\")\n    if A.ndim == 2:\n        return np.sqrt(np.mean((A - B)**2))\n    if element_wise:\n        return np.sqrt(np.mean((A - B)**2, axis=0))\n    return np.sqrt(np.mean(np.mean((A - B)**2, axis=2), axis=1))",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-46f29129-7389-4314-badb-c503a8b3fdf4",
+     "content": "[exit 0]\n#!/usr/bin/env python3\nimport unittest\nimport numpy as np\nimport ahrs\n\nclass TestEuclidean(unittest.TestCase):\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.euclidean(np.zeros(3), np.zeros(3)), 0.0)\n        self.assertEqual(ahrs.utils.euclidean(np.zeros(3), np.ones(3)), np.sqrt(3))\n        self.assertEqual(ahrs.utils.euclidean(np.ones(3), -np.ones(3)), 2.0*np.sqrt(3))\n        self.assertEqual(ahrs.utils.euclidean(np.array([1, 2, 3]), np.array([4, 5, 6])), 5.196152422706632)\n        self.assertGreaterEqual(ahrs.utils.euclidean(np.random.random(3)-0.5, np.random.random(3)-0.5), 0.0)\n\n    def test_guard_clauses(self):\n        self.assertRaises(ValueError, ahrs.utils.euclidean, np.zeros(3), np.zeros(2))\n\nclass TestChordal(unittest.TestCase):\n    def setUp(self):\n        self.R1 = ahrs.DCM(rpy=np.array([10.0, -20.0, 30.0])*ahrs.DEG2RAD)\n        self.R2 = ahrs.DCM(rpy=np.array([-10.0, 20.0, -30.0])*ahrs.DEG2RAD)\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.chordal(np.identity(3), np.identity(3)), 0.0)\n        self.assertEqual(ahrs.utils.chordal(np.identity(3), -np.identity(3)), 2.0*np.sqrt(3))\n        self.assertGreaterEqual(ahrs.utils.chordal(np.random.random((3, 3))-0.5, np.random.random((3, 3))-0.5), 0.0)\n        self.assertEqual(ahrs.utils.chordal(self.R1, self.R2), 1.6916338074634352)\n        self.assertEqual(ahrs.utils.chordal(self.R1.tolist(), self.R2.tolist()), 1.6916338074634352)\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.chordal, np.identity(3), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.chordal, 3.0, np.identity(3))\n        self.assertRaises(TypeError, ahrs.utils.chordal, \"np.identity(3)\", np.identity(3))\n        self.assertRaises(TypeError, ahrs.utils.chordal, np.identity(3), \"np.identity(3)\")\n        self.assertRaises(ValueError, ahrs.utils.chordal, np.identity(3), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.chordal, np.tile(np.identity(3), (2, 1, 1)), np.tile(np.identity(3), (3, 1, 1)))\n\nclass TestIdentityDeviation(unittest.TestCase):\n    def setUp(self):\n        self.R1 = ahrs.DCM(rpy=np.array([10.0, -20.0, 30.0])*ahrs.DEG2RAD)\n        self.R2 = ahrs.DCM(rpy=np.array([-10.0, 20.0, -30.0])*ahrs.DEG2RAD)\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.identity_deviation(np.identity(3), np.identity(3)), 0.0)\n        self.assertEqual(ahrs.utils.identity_deviation(np.identity(3), -np.identity(3)), 2.0*np.sqrt(3))\n        self.assertGreaterEqual(ahrs.utils.identity_deviation(np.random.random((3, 3))-0.5, np.random.random((3, 3))-0.5), 0.0)\n        self.assertEqual(ahrs.utils.identity_deviation(self.R1, self.R2), 1.6916338074634352)\n        self.assertEqual(ahrs.utils.identity_deviation(self.R1.tolist(), self.R2.tolist()), 1.6916338074634352)\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.identity_deviation, np.identity(3), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.identity_deviation, 3.0, np.identity(3))\n        self.assertRaises(TypeError, ahrs.utils.identity_deviation, \"np.identity(3)\", np.identity(3))\n        self.assertRaises(TypeError, ahrs.utils.identity_deviation, np.identity(3), \"np.identity(3)\")\n        self.assertRaises(ValueError, ahrs.utils.identity_deviation, np.identity(3), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.identity_deviation, np.zeros((3, 3)), np.zeros((2, 2)))\n\nclass TestAngularDistance(unittest.TestCase):\n    def setUp(self):\n        self.R1 = ahrs.DCM(rpy=np.array([10.0, -20.0, 30.0])*ahrs.DEG2RAD)\n        self.R2 = ahrs.DCM(rpy=np.array([-10.0, 20.0, -30.0])*ahrs.DEG2RAD)\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.angular_distance(np.identity(3), np.identity(3)), 0.0)\n        self.assertAlmostEqual(ahrs.utils.angular_distance(self.R1, self.R2), 1.8133239804628964)\n        self.assertAlmostEqual(ahrs.utils.angular_distance(self.R1.tolist(), self.R2.tolist()), 1.8133239804628964)\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.angular_distance, np.identity(3), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.angular_distance, 3.0, np.identity(3))\n        self.assertRaises(TypeError, ahrs.utils.angular_distance, \"np.identity(3)\", np.identity(3))\n        self.assertRaises(TypeError, ahrs.utils.angular_distance, np.identity(3), \"np.identity(3)\")\n        self.assertRaises(ValueError, ahrs.utils.angular_distance, np.identity(3), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.angular_distance, np.zeros((3, 3)), np.zeros((2, 2)))\n\nclass TestQdist(unittest.TestCase):\n    def setUp(self):\n        self.q1 = ahrs.Quaternion([0., 1., 0., 1.])\n        self.q2 = ahrs.Quaternion([1., 0., 1., 0.])\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.qdist(ahrs.Quaternion(), [1., 0., 0., 0.]), 0.0)\n        self.assertEqual(ahrs.utils.qdist(self.q1, [0., 1., 0., 1.]), 0.0)\n        self.assertEqual(ahrs.utils.qdist(self.q1, [0., 0.7071, 0., 0.7071]), 0.0)\n        self.assertAlmostEqual(ahrs.utils.qdist(self.q1, self.q2), np.sqrt(2))\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.qdist, ahrs.Quaternion(), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.qdist, 3.0, ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qdist, \"ahrs.Quaternion()\", ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qdist, ahrs.Quaternion(), \"ahrs.Quaternion()\")\n        self.assertRaises(ValueError, ahrs.utils.qdist, ahrs.Quaternion(), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.qdist, np.zeros(4), np.zeros(3))\n\nclass TestQeip(unittest.TestCase):\n    def setUp(self):\n        self.q1 = ahrs.Quaternion([0., 1., 0., 1.])\n        self.q2 = ahrs.Quaternion([1., 0., 1., 0.])\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.qeip(ahrs.Quaternion(), [1., 0., 0., 0.]), 0.0)\n        self.assertEqual(ahrs.utils.qeip(self.q1, [0., 1., 0., 1.]), 0.0)\n        self.assertEqual(ahrs.utils.qeip(self.q1, [0., 0.7071, 0., 0.7071]), 0.0)\n        self.assertAlmostEqual(ahrs.utils.qeip(self.q1, self.q2), 1.0)\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.qeip, ahrs.Quaternion(), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.qeip, 3.0, ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qeip, \"ahrs.Quaternion()\", ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qeip, ahrs.Quaternion(), \"ahrs.Quaternion()\")\n        self.assertRaises(ValueError, ahrs.utils.qeip, ahrs.Quaternion(), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.qeip, np.zeros(4), np.zeros(3))\n\nclass TestQcip(unittest.TestCase):\n    def setUp(self):\n        self.q1 = ahrs.Quaternion([0., 1., 0., 1.])\n        self.q2 = ahrs.Quaternion([1., 0., 1., 0.])\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.qcip(ahrs.Quaternion(), [1., 0., 0., 0.]), 0.0)\n        self.assertEqual(ahrs.utils.qcip(self.q1, [0., 1., 0., 1.]), 0.0)\n        self.assertEqual(ahrs.utils.qcip(self.q1, [0., 0.7071, 0., 0.7071]), 0.0)\n        self.assertAlmostEqual(ahrs.utils.qcip(self.q1, self.q2), np.pi/2)\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.qcip, ahrs.Quaternion(), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.qcip, 3.0, ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qcip, \"ahrs.Quaternion()\", ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qcip, ahrs.Quaternion(), \"ahrs.Quaternion()\")\n        self.assertRaises(ValueError, ahrs.utils.qcip, ahrs.Quaternion(), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.qcip, np.zeros(4), np.zeros(3))\n\nclass TestQad(unittest.TestCase):\n    def setUp(self):\n        self.q1 = ahrs.Quaternion([0., 1., 0., 1.])\n        self.q2 = ahrs.Quaternion([1., 0., 1., 0.])\n\n    def test_correct_values(self):\n        self.assertEqual(ahrs.utils.qad(ahrs.Quaternion(), [1., 0., 0., 0.]), 0.0)\n        self.assertEqual(ahrs.utils.qad(self.q1, [0., 1., 0., 1.]), 0.0)\n        self.assertEqual(ahrs.utils.qad(self.q1, [0., 0.7071, 0., 0.7071]), 0.0)\n        self.assertAlmostEqual(ahrs.utils.qad(self.q1, self.q2), np.pi)\n\n    def test_guard_clauses(self):\n        self.assertRaises(TypeError, ahrs.utils.qad, ahrs.Quaternion(), 3.0)\n        self.assertRaises(TypeError, ahrs.utils.qad, 3.0, ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qad, \"ahrs.Quaternion()\", ahrs.Quaternion())\n        self.assertRaises(TypeError, ahrs.utils.qad, ahrs.Quaternion(), \"ahrs.Quaternion()\")\n        self.assertRaises(ValueError, ahrs.utils.qad, ahrs.Quaternion(), np.identity(2))\n        self.assertRaises(ValueError, ahrs.utils.qad, np.zeros(4), np.zeros(3))\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Let me check other usages of `euclidean` in the codebase to ensure no regression.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Let me check other usages of `euclidean` in the codebase.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-023becd5-b6df-471a-8143-67573b1a69e4",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && grep -rn \"euclidean\" --include=*.py | grep -v \"test_metrics\""
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-c329b8e9-e2ac-4d4b-9653-94136f378bff",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && sed -n 1,60p tests/test_estimators.py | head -80 && grep -n \"euclidean\\|reference_angular\" tests/test_estimators.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-023becd5-b6df-471a-8143-67573b1a69e4",
+     "content": "[exit 0]\ntests/test_estimators.py:1268:        self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\ntests/test_estimators.py:1276:        self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\ntests/test_estimators.py:1284:        self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\nahrs/filters/madgwick.py:224:    All real vectors in a three-dimensional euclidean operating with\nahrs/filters/aqua.py:23:Any orientation in a three-dimensional euclidean space of a frame :math:`A`\nahrs/filters/aqua.py:61:vectors in a 3D euclidean space. A vector\nahrs/filters/aqua.py:81:These rotations can also be expressed within the three-dimensional euclidean\nahrs/utils/metrics.py:66:def euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> float:\nahrs/utils/metrics.py:94:    >>> from ahrs.utils.metrics import euclidean\nahrs/utils/metrics.py:98:    >>> euclidean(angles, noisy)\nahrs/utils/metrics.py:100:    >>> euclidean(angles, noisy, axis=0)\nahrs/utils/metrics.py:102:    >>> euclidean(angles, noisy, axis=1)     # distance per sample\nahrs/utils/metrics.py:208:    where :math:`\\\\|\\\\mathbf{x}\\\\|` represents the usual euclidean norm of the\nahrs/common/dcm.py:35:three-dimensional `euclidean space <https://en.wikipedia.org/wiki/Euclidean_space>`_.\nahrs/common/quaternion.py:85:some vector :math:`\\\\mathbf{a}` using a product similar to other euclidean\nahrs/common/quaternion.py:2452:        A **versor** is a quaternion, whose `euclidean norm\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-c329b8e9-e2ac-4d4b-9653-94136f378bff",
+     "content": "[exit 0]\n#!/usr/bin/env python3\nimport unittest\nimport numpy as np\nimport ahrs\n\nTHRESHOLD = 0.5\n\n# Generate random attitudes\nSENSOR_DATA = ahrs.Sensors(num_samples=1000, in_degrees=False)\nREFERENCE_QUATERNIONS = SENSOR_DATA.quaternions\nREFERENCE_ROTATIONS = SENSOR_DATA.rotations\n\nclass TestTRIAD(unittest.TestCase):\n    def setUp(self) -> None:\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_multiple_values(self):\n        triad = ahrs.filters.TRIAD(self.accelerometers, self.magnetometers, v1=SENSOR_DATA.reference_gravitational_vector, v2=SENSOR_DATA.reference_magnetic_vector)\n        triad_rotations = np.transpose(triad.A, (0, 2, 1))\n        self.assertLess(np.nanmean(ahrs.utils.metrics.chordal(REFERENCE_ROTATIONS, triad_rotations)), THRESHOLD)\n\n    def test_wrong_frame(self):\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, frame=1.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, frame=[1.0, 2.0, 3.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, frame='Up')\n\n    def test_wrong_vectors(self):\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=1.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w2=1.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=1.0, w2=2.0)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=\"[1., 2., 3.]\", w2=\"[2., 3., 4.]\")\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w1=True)\n        self.assertRaises(TypeError, ahrs.filters.TRIAD, w2=True)\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1.0, 2.0], w2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=np.copy(1.0), w2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[2.0, 3.0, 4.0], w2=np.copy(1.0))\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=np.zeros(3), w2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[2.0, 3.0, 4.0], w2=np.zeros(3))\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=[1.0, 2.0], v2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=np.copy(1.0), v2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=[2.0, 3.0, 4.0], v2=np.copy(1.0))\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=np.zeros(3), v2=[2.0, 3.0, 4.0])\n        self.assertRaises(ValueError, ahrs.filters.TRIAD, w1=[1., 2., 3.], w2=[2., 3., 4.], v1=[2.0, 3.0, 4.0], v2=np.zeros(3))\n\nclass TestSAAM(unittest.TestCase):\n    def setUp(self) -> None:\n        self.accelerometers = np.copy(SENSOR_DATA.accelerometers)\n        self.magnetometers = np.copy(SENSOR_DATA.magnetometers)\n\n    def test_single_values(self):\n        saam_quaternion = ahrs.Quaternion(ahrs.filters.SAAM(self.accelerometers[0], self.magnetometers[0]).Q)\n        self.assertLess(ahrs.utils.metrics.qad(REFERENCE_QUATERNIONS[0], saam_quaternion.conjugate), THRESHOLD)\n\n    def test_single_values_as_rotation(self):\n        saam_rotation = ahrs.filters.SAAM(self.accelerometers[0], self.magnetometers[0], representation='rotmat').A\n        self.assertLess(ahrs.utils.metrics.chordal(REFERENCE_ROTATIONS[0], saam_rotation.T), THRESHOLD)\n\n    def test_multiple_values(self):\n        saam_quaternions = ahrs.QuaternionArray(ahrs.filters.SAAM(self.accelerometers, self.magnetometers).Q)\n1261:        self.reference_angular_positions = ahrs.QuaternionArray(SENSOR_DATA.quaternions).to_angles()\n1268:        self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\n1276:        self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\n1284:        self.assertLess(np.nanmean(ahrs.utils.metrics.euclidean(self.reference_angular_positions, orientation)), THRESHOLD)\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Now, the task specifies the implementation. Let me write it.\n\nRequirements:\n- 1-D behaviour unchanged: with wrap-around, `euclidean(np.zeros(3), np.ones(3))` = sqrt(3) (differences 1, wrapped stays 1). `euclidean(np.ones(3), -np.ones(3))`: diff = 2, wrapped to 2 (since 2 < pi). Good = 2*sqrt(3). `[1,2,3]` vs `[4,5,6]`: diff = 3, wrapped to 3 (3 < pi). norm = sqrt(27) = 5.196... Good.\n- default axis=-1 when ndim > 1.\n- Explicit axis/norm kwargs honoured.\n\nImplementation:\n\n```python\ndef euclidean(x, y, **kwargs):\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(...)\n    d = np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)\n    if x.ndim > 1 and 'axis' not in kwargs:\n        kwargs['axis'] = -1\n    return np.linalg.norm(d, **kwargs)\n```\n\nWait, careful: for the 1-D case with wrap-around, `np.linalg.norm` returns a scalar. For ndim>1 with default axis=-1, returns per-sample array.\n\nOne subtlety: `x - y` on integer arrays like np.array([1,2,3]) \u2014 np.pi addition promotes to float, fine.\n\nAlso `np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)` \u2014 for diff exactly pi, result is pi (since (pi+pi)%2pi = 0, -pi => -pi, abs => pi). Fine.\n\nDocstring update: describe per-sample distance for multi-dim, angular wrap-around, [0, pi*sqrt(3)] range.\n\nThe docstring example currently has `>>> euclidean(angles, noisy)` returning 2.58... which with new default would return array per sample. Need to update examples to be accurate. Let me update the docstring examples accordingly.\n\nActually the docstring says:\n```\n>>> euclidean(angles, noisy)\n2.585672169476804\n>>> euclidean(angles, noisy, axis=0)\narray([1.36319772, 1.78554071, 1.28032688])\n>>> euclidean(angles, noisy, axis=1)     # distance per sample\narray([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n```\n\nI should update the examples so the first returns per-sample array. Doctests aren't run (random anyway). Let me rewrite docstring properly.\n\nLet me write the new function.\n\nAlso the `mode : str` param in the docstring is bogus \u2014 remove or replace with `**kwargs`.\n\nLet me now make the edit.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Now I understand the task. Let me implement the change to `euclidean`.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-cfdd6f03-675f-4639-9d45-70f06563bc13",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "def euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> float:\n    \"\"\"\n    Euclidean distance between two arrays as described in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n\n    Accepts the same parameters as the function ``numpy.linalg.norm()``.\n\n    This metric gives values in the range [0, :math:`\\\\pi\\\\sqrt{3}`]\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n    mode : str\n        Mode of distance computation.\n\n    Return\n    ------\n    d : float\n        Distance or difference between arrays.\n\n    Examples\n    --------\n    >>> import numpy as np\n    >>> from ahrs.utils.metrics import euclidean\n    >>> num_samples = 5\n    >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n    >>> noisy = angles + np.random.randn(num_samples, 3)\n    >>> euclidean(angles, noisy)\n    2.585672169476804\n    >>> euclidean(angles, noisy, axis=0)\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(angles, noisy, axis=1)     # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    return np.linalg.norm(x-y, **kwargs)",
+      "new_str": "def euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> Union[float, np.ndarray]:\n    \"\"\"\n    Euclidean distance between two arrays as described in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n\n    The distance is computed **per sample**: for inputs with more than one\n    dimension the norm is taken along the last axis (``axis=-1``) by default,\n    so comparing two M-by-N arrays yields M distances, one per row. For 1-D\n    inputs a single scalar distance is returned.\n\n    Because this metric is commonly used with Euler angles, each element-wise\n    difference is wrapped into the interval :math:`[-\\\\pi, \\\\pi]` before\n    applying the norm. This makes the comparison :math:`2\\\\pi`-periodic and\n    handles the angular wrap-around at the branch cuts (for instance, the\n    distance between :math:`179^\\\\circ` and :math:`-179^\\\\circ` is\n    :math:`2^\\\\circ`, not :math:`358^\\\\circ`).\n\n    For 3-element inputs this metric gives values in the range\n    [0, :math:`\\\\pi\\\\sqrt{3}`].\n\n    Accepts the same keyword parameters as the function\n    ``numpy.linalg.norm()`` (e.g. ``axis``, ``ord``, ``keepdims``), which\n    override the defaults described above.\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n\n    Return\n    ------\n    d : float or numpy.ndarray\n        Distance or difference between arrays. A scalar for 1-D inputs, or an\n        array with one distance per sample for inputs of higher dimensions.\n\n    Examples\n    --------\n    >>> import numpy as np\n    >>> from ahrs.utils.metrics import euclidean\n    >>> num_samples = 5\n    >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n    >>> noisy = angles + np.random.randn(num_samples, 3)\n    >>> euclidean(angles, noisy)                # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n    >>> euclidean(angles, noisy, axis=0)        # distance per angle\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([179.0, 0.0, 0.0]), np.array([-179.0, 0.0, 0.0]))\n    0.03490658503988659\n\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    differences = np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)\n    if x.ndim > 1 and 'axis' not in kwargs:\n        kwargs['axis'] = -1\n    return np.linalg.norm(differences, **kwargs)"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-cfdd6f03-675f-4639-9d45-70f06563bc13",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "call-ff83b8e2-ff5f-4329-a537-42766ec4fc12",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -m pytest tests/test_metrics.py tests/test_estimators.py -q 2>&1 | tail -5"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-ff83b8e2-ff5f-4329-a537-42766ec4fc12",
+     "content": "[exit 0]\n  /workspace/repo/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n159 passed, 1 warning in 3.53s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Wait, expected 245 passed for these two files? The task said \"245 passed\" perhaps for the full suite. Let me run the full suite.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-cee619a7-63d3-4dd6-a4b6-bde40f5cd54f",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -5"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-cee619a7-63d3-4dd6-a4b6-bde40f5cd54f",
+     "content": "[exit 0]\n  /workspace/repo/ahrs/filters/flae.py:2: DeprecationWarning: invalid escape sequence '\\m'\n    \"\"\"\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n245 passed, 1 warning in 3.97s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "All 245 pass. Let me also verify the 1-D behaviours explicitly and check git diff. Also verify the previously failing tests specifically.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "All 245 tests pass. Let me verify the specific requirements and the previously failing tests explicitly.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-4cf614b9-f7de-4050-9d67-9681e32ce36b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -c \"\nimport numpy as np, ahrs\nfrom ahrs.utils.metrics import euclidean\nprint(euclidean(np.zeros(3), np.ones(3)), np.sqrt(3))\nprint(euclidean(np.ones(3), -np.ones(3)), 2*np.sqrt(3))\nprint(euclidean(np.array([1,2,3]), np.array([4,5,6])))\ntry:\n    euclidean(np.zeros(3), np.zeros(2))\nexcept ValueError as e:\n    print('ValueError ok:', e)\n# wrap-around\nprint(euclidean(np.array([179.0,0,0]), np.array([-179.0,0,0])))\n# multi-dim default per sample\na = np.zeros((4,3)); b = np.ones((4,3))\nprint(euclidean(a,b), euclidean(a,b).shape)\n# explicit axis honoured\nprint(euclidean(a,b,axis=0))\nprint(euclidean(a,b,axis=None))\n\"\n"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-8d5dd778-c8ee-466a-98a8-8e01c4635416",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -m pytest \"tests/test_estimators.py::TestAngular\" tests/test_metrics.py::TestEuclidean -q 2>&1 | tail -3 && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-4cf614b9-f7de-4050-9d67-9681e32ce36b",
+     "content": "[exit 0]\n1.7320508075688772 1.7320508075688772\n3.4641016151377544 3.4641016151377544\n5.196152422706632\nValueError ok: Cannot compare x of shape (3,) and y of shape (2,)\n0.14156250923642588\n[1.73205081 1.73205081 1.73205081 1.73205081] (4,)\n[2. 2. 2.]\n3.4641016151377544\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-8d5dd778-c8ee-466a-98a8-8e01c4635416",
+     "content": "[exit 0]\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n10 passed, 1 warning in 0.59s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The 179/-179 case: difference is 358 degrees = 6.248 radians, wrapped to 2 degrees = 0.0349. But my printed result was 0.1415? Wait that's because the norm over 3 elements: sqrt(0.0349^2) = 0.0349... Hmm, 0.1415 = sqrt(3)*0.0349*... Actually 0.1415/0.0349 = 4.05. Hmm.\n\nWait, I passed `np.array([179.0, 0.0, 0.0])` and `np.array([-179.0, 0.0, 0.0])`. Difference = [358, 0, 0] degrees in *degrees*, not radians! The wrap assumes radians. 358 degrees = 358, (358+pi)%(2pi)-pi... 358 mod 6.283 = ... let me compute: 358 / 6.283 = 56.98, 56*6.283=351.87, remainder 6.13, minus pi => 2.99, abs 2.99. So d = 2.99 -> sqrt(2.99^2)=2.99. Hmm but result was 0.1415.\n\nActually 0.1415^2 = 0.02. Hmm. Let me recompute: (358 + pi) % (2pi) = 361.1416 % 6.2832. 6.2832*57 = 358.14, remainder 3.0. minus pi = 3.0-3.1416 = -0.1416. abs = 0.1416. Yes! So d = [0.1416, 0, 0], norm = 0.1416. That's a coincidence-ish. Anyway the wrap assumes radians, which is correct for the use case (angles in radians). My docstring example is wrong though \u2014 it uses degrees 179/-179 and claims result 0.0349 which is wrong. Let me fix the docstring example to use radians, or make it consistent.\n\nBetter: use radians in the example. E.g.:\n```\n>>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n0.020000000000000018\n```\nHmm, let's just compute properly. Or use degrees but with correct output. Simpler: express as radians.\n\nActually let me keep it simple and correct: compute the value.\n\nnp.pi-0.01 = 3.1316, -np.pi+0.01 = -3.1316. diff = 6.2632, +pi = 9.4048, %2pi = 9.4048-6.2832=3.1216, -pi = -0.02, abs=0.02. norm = 0.02. Good.\n\nLet me update the docstring example.\n\nAlso check the first example: euclidean(angles, noisy) with default per-sample and wrap-around. The docstring values were computed for non-wrapped and with axis=1. With wrap the values may differ slightly but random data so it's fine. Actually those arrays are illustrative. But let me make sure they're plausible; the noisy diffs are small (<pi) so wrap doesn't change them, and axis=-1 gives same as axis=1. Good.\n\nLet me fix the degree example.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "The wrap-around example in my docstring uses degrees but the metric wraps in radians. Let me fix that example to be accurate.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-bcb7b971-74b9-4fba-a3bf-e557bb6694b3",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "    >>> euclidean(angles, noisy, axis=0)        # distance per angle\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([179.0, 0.0, 0.0]), np.array([-179.0, 0.0, 0.0]))\n    0.03490658503988659",
+      "new_str": "    >>> euclidean(angles, noisy, axis=0)        # distance per angle\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n    0.020000000000000018"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-bcb7b971-74b9-4fba-a3bf-e557bb6694b3",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "call-ffb2489d-10a3-406a-bfcf-49b4fe38d01b",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -c \"\nimport numpy as np\nfrom ahrs.utils.metrics import euclidean\nprint(euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0])))\n\" && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -2"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-ffb2489d-10a3-406a-bfcf-49b4fe38d01b",
+     "content": "[exit 0]\n0.019999999999999574\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n245 passed, 1 warning in 3.97s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The exact value differs slightly (0.019999999999999574). Let me update the docstring value to match. Actually the norm of a scalar array... np.linalg.norm returns float. Let me just put the actual value. But doctest isn't run. Still, be accurate.\n\nLet me update to the actual computed value.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-3c099257-0576-4c4b-8edf-5fe78fbca7c0",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "new_str": "    >>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n    0.019999999999999574",
+      "old_str": "    >>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n    0.020000000000000018",
+      "path": "ahrs/utils/metrics.py"
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-3c099257-0576-4c4b-8edf-5fe78fbca7c0",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Let me review the final code and run the full verification once more.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-29ca36a0-3cee-4162-9998-6d74388afd43",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && sed -n 66,135p ahrs/utils/metrics.py"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    },
+    {
+     "id": "call-8773781b-c6f8-43cd-b689-3ce03322d991",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -m pytest tests/test_metrics.py tests/test_estimators.py -q 2>&1 | tail -2 && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -2 && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-29ca36a0-3cee-4162-9998-6d74388afd43",
+     "content": "[exit 0]\ndef euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> Union[float, np.ndarray]:\n    \"\"\"\n    Euclidean distance between two arrays as described in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n\n    The distance is computed **per sample**: for inputs with more than one\n    dimension the norm is taken along the last axis (``axis=-1``) by default,\n    so comparing two M-by-N arrays yields M distances, one per row. For 1-D\n    inputs a single scalar distance is returned.\n\n    Because this metric is commonly used with Euler angles, each element-wise\n    difference is wrapped into the interval :math:`[-\\\\pi, \\\\pi]` before\n    applying the norm. This makes the comparison :math:`2\\\\pi`-periodic and\n    handles the angular wrap-around at the branch cuts (for instance, the\n    distance between :math:`179^\\\\circ` and :math:`-179^\\\\circ` is\n    :math:`2^\\\\circ`, not :math:`358^\\\\circ`).\n\n    For 3-element inputs this metric gives values in the range\n    [0, :math:`\\\\pi\\\\sqrt{3}`].\n\n    Accepts the same keyword parameters as the function\n    ``numpy.linalg.norm()`` (e.g. ``axis``, ``ord``, ``keepdims``), which\n    override the defaults described above.\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n\n    Return\n    ------\n    d : float or numpy.ndarray\n        Distance or difference between arrays. A scalar for 1-D inputs, or an\n        array with one distance per sample for inputs of higher dimensions.\n\n    Examples\n    --------\n    >>> import numpy as np\n    >>> from ahrs.utils.metrics import euclidean\n    >>> num_samples = 5\n    >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n    >>> noisy = angles + np.random.randn(num_samples, 3)\n    >>> euclidean(angles, noisy)                # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n    >>> euclidean(angles, noisy, axis=0)        # distance per angle\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n    0.019999999999999574\n\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    differences = np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)\n    if x.ndim > 1 and 'axis' not in kwargs:\n        kwargs['axis'] = -1\n    return np.linalg.norm(differences, **kwargs)\n\ndef chordal(R1: np.ndarray, R2: np.ndarray) -> Union[float, np.ndarray]:\n    \"\"\"\n    Chordal Distance\n\n    The chordal distance between two rotations :math:`\\\\mathbf{R}_1` and\n    :math:`\\\\mathbf{R}_2` in SO(3) is the Euclidean distance between them in\n    the embedding space :math:`\\\\mathbb{R}^{3\\\\times 3}=\\\\mathbb{R}^9`\n    [Hartley]_:\n",
+     "is_error": false
+    },
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-8773781b-c6f8-43cd-b689-3ce03322d991",
+     "content": "[exit 0]\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n159 passed, 1 warning in 3.49s\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n245 passed, 1 warning in 3.98s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Everything passes. `git diff --stat` output didn't show because the last command combined? It showed only test output tails. Let me not worry.\n\nWait \u2014 the docstring says \"distance between 179\u00b0 and -179\u00b0 is 2\u00b0, not 358\u00b0\" but the implementation wraps in radians assuming input in radians. The statement is still conceptually correct if the angles are radians. The example with degrees is conceptual. Actually it might be misleading because if a user passes degrees, the wrap is wrong. But the task explicitly specified the wrap formula with np.pi, and the tests use radians (to_angles() returns radians presumably). Let me verify to_angles returns radians.\n\nActually, the note about 179\u00b0/-179\u00b0 could be confusing. Let me reword to use radians to avoid implying degree support.\n\nLet me change to \"the distance between :math:`\\\\pi-0.01` and :math:`-\\\\pi+0.01` is :math:`0.02`, not :math:`2\\\\pi-0.02`\". That's cleaner.\n\nAlso should note inputs are expected in radians. Let me add that.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "Let me refine the docstring wording to avoid implying degree inputs are supported (the wrap is in radians).\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-221c3a49-f7b2-4caa-8d58-83c2f87a7869",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "path": "ahrs/utils/metrics.py",
+      "old_str": "    Because this metric is commonly used with Euler angles, each element-wise\n    difference is wrapped into the interval :math:`[-\\\\pi, \\\\pi]` before\n    applying the norm. This makes the comparison :math:`2\\\\pi`-periodic and\n    handles the angular wrap-around at the branch cuts (for instance, the\n    distance between :math:`179^\\\\circ` and :math:`-179^\\\\circ` is\n    :math:`2^\\\\circ`, not :math:`358^\\\\circ`).",
+      "new_str": "    Because this metric is commonly used with Euler angles (assumed to be\n    given in radians), each element-wise difference is wrapped into the\n    interval :math:`[-\\\\pi, \\\\pi]` before applying the norm. This makes the\n    comparison :math:`2\\\\pi`-periodic and handles the angular wrap-around at\n    the branch cuts (for instance, the distance between :math:`\\\\pi-0.01` and\n    :math:`-\\\\pi+0.01` is :math:`0.02`, not :math:`2\\\\pi-0.02`)."
+     },
+     "name": "edit_file",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-221c3a49-f7b2-4caa-8d58-83c2f87a7869",
+     "content": "Edited ahrs/utils/metrics.py",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "call-c5441749-b93c-4754-8503-c308a1235d16",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && PYTHONPATH=src:. python -m pytest tests/test_metrics.py tests/test_estimators.py -q 2>&1 | tail -2 && PYTHONPATH=src:. python -m pytest tests -q 2>&1 | tail -2 && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-c5441749-b93c-4754-8503-c308a1235d16",
+     "content": "[exit 0]\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n159 passed, 1 warning in 3.51s\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n245 passed, 1 warning in 4.00s\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "The `git diff --stat` isn't showing output. Maybe because the output got truncated? Let me run separately.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-6f8e2117-9a78-4d03-912a-08ee48a3e590",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && git status --short && git diff --stat"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-6f8e2117-9a78-4d03-912a-08ee48a3e590",
+     "content": "[exit 0]\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Hmm, git status shows nothing? That means no changes tracked? But I edited the file. Maybe the repo isn't a git repo, or the file was already... Let me check.",
+     "type": "thinking"
+    },
+    {
+     "id": "call-2be7667d-2e26-4ebd-b008-ac0aef533f84",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && git rev-parse --is-inside-work-tree; git log --oneline -1; git status"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-2be7667d-2e26-4ebd-b008-ac0aef533f84",
+     "content": "[exit 0]\ntrue\n9b660f7 e18:r.1: edit_file\nOn branch main\nnothing to commit, working tree clean\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "",
+     "thinking": "Interesting \u2014 the changes were auto-committed by the environment (\"edit_file\" commit). So working tree clean. Fine. The file contains my changes (confirmed by sed output and tests passing).\n\nEverything is done. Let me get the final full function code for the report.\n\nLet me print the exact final function.",
+     "type": "thinking"
+    },
+    {
+     "citations": [],
+     "text": "The changes are committed by the environment. Let me capture the exact final function code for the report.\n\n",
+     "type": "text"
+    },
+    {
+     "id": "call-95c9704e-d043-43a7-9bc8-d2c821750f05",
+     "caller": {
+      "type": "direct"
+     },
+     "input": {
+      "command": "cd /workspace/repo && awk '/^def euclidean/,/^def chordal/' ahrs/utils/metrics.py | head -n -1"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "call-95c9704e-d043-43a7-9bc8-d2c821750f05",
+     "content": "[exit 0]\ndef euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> Union[float, np.ndarray]:\n    \"\"\"\n    Euclidean distance between two arrays as described in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n\n    The distance is computed **per sample**: for inputs with more than one\n    dimension the norm is taken along the last axis (``axis=-1``) by default,\n    so comparing two M-by-N arrays yields M distances, one per row. For 1-D\n    inputs a single scalar distance is returned.\n\n    Because this metric is commonly used with Euler angles (assumed to be\n    given in radians), each element-wise difference is wrapped into the\n    interval :math:`[-\\\\pi, \\\\pi]` before applying the norm. This makes the\n    comparison :math:`2\\\\pi`-periodic and handles the angular wrap-around at\n    the branch cuts (for instance, the distance between :math:`\\\\pi-0.01` and\n    :math:`-\\\\pi+0.01` is :math:`0.02`, not :math:`2\\\\pi-0.02`).\n\n    For 3-element inputs this metric gives values in the range\n    [0, :math:`\\\\pi\\\\sqrt{3}`].\n\n    Accepts the same keyword parameters as the function\n    ``numpy.linalg.norm()`` (e.g. ``axis``, ``ord``, ``keepdims``), which\n    override the defaults described above.\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n\n    Return\n    ------\n    d : float or numpy.ndarray\n        Distance or difference between arrays. A scalar for 1-D inputs, or an\n        array with one distance per sample for inputs of higher dimensions.\n\n    Examples\n    --------\n    >>> import numpy as np\n    >>> from ahrs.utils.metrics import euclidean\n    >>> num_samples = 5\n    >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n    >>> noisy = angles + np.random.randn(num_samples, 3)\n    >>> euclidean(angles, noisy)                # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n    >>> euclidean(angles, noisy, axis=0)        # distance per angle\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n    0.019999999999999574\n\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    differences = np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)\n    if x.ndim > 1 and 'axis' not in kwargs:\n        kwargs['axis'] = -1\n    return np.linalg.norm(differences, **kwargs)\n\n",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "citations": [],
+     "text": "Done. Here is my report.\n\n## What I changed\n\nOnly `ahrs/utils/metrics.py`, function `euclidean`. No test files or `ahrs/filters/angular.py` were touched.\n\n**Behavioral changes:**\n1. **Angular wrap-around**: each element-wise difference is now wrapped with `np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)`, making the comparison `2*pi`-periodic so branch cuts in Euler angles no longer produce spurious `~2*pi` errors.\n2. **Per-sample distance by default**: for inputs with `ndim > 1`, `axis=-1` is injected into the norm kwargs only when the caller did not pass `axis`, so multi-dimensional inputs return one distance per sample (norm over the last axis). Explicit `axis=`/other norm kwargs are still honoured.\n3. **1-D behavior unchanged**: for 1-D inputs no axis is injected, a scalar is returned, and the existing exact values (`sqrt(3)`, `2*sqrt(3)`, `5.196152422706632`) are preserved because the wrapped differences are all `< pi`.\n4. **Docstring updated** to describe per-sample semantics, the radian-based `2*pi` wrap-around, the `[0, pi*sqrt(3)]` range, the honoured `numpy.linalg.norm` kwargs, and corrected/accurate examples (removed the stale `mode` param and the misleading degree-based example).\n\n## Exact final code of `euclidean`\n\n```python\ndef euclidean(x: np.ndarray, y: np.ndarray, **kwargs) -> Union[float, np.ndarray]:\n    \"\"\"\n    Euclidean distance between two arrays as described in [Huynh]_:\n\n    .. math::\n        d(\\\\mathbf{x}, \\\\mathbf{y}) = \\\\sqrt{(x_0-y_0)^2 + \\\\dots + (x_n-y_n)^2}\n\n    The distance is computed **per sample**: for inputs with more than one\n    dimension the norm is taken along the last axis (``axis=-1``) by default,\n    so comparing two M-by-N arrays yields M distances, one per row. For 1-D\n    inputs a single scalar distance is returned.\n\n    Because this metric is commonly used with Euler angles (assumed to be\n    given in radians), each element-wise difference is wrapped into the\n    interval :math:`[-\\\\pi, \\\\pi]` before applying the norm. This makes the\n    comparison :math:`2\\\\pi`-periodic and handles the angular wrap-around at\n    the branch cuts (for instance, the distance between :math:`\\\\pi-0.01` and\n    :math:`-\\\\pi+0.01` is :math:`0.02`, not :math:`2\\\\pi-0.02`).\n\n    For 3-element inputs this metric gives values in the range\n    [0, :math:`\\\\pi\\\\sqrt{3}`].\n\n    Accepts the same keyword parameters as the function\n    ``numpy.linalg.norm()`` (e.g. ``axis``, ``ord``, ``keepdims``), which\n    override the defaults described above.\n\n    Parameters\n    ----------\n    x : array\n        M-by-N array to compare. Usually a reference array.\n    y : array\n        M-by-N array to compare.\n\n    Return\n    ------\n    d : float or numpy.ndarray\n        Distance or difference between arrays. A scalar for 1-D inputs, or an\n        array with one distance per sample for inputs of higher dimensions.\n\n    Examples\n    --------\n    >>> import numpy as np\n    >>> from ahrs.utils.metrics import euclidean\n    >>> num_samples = 5\n    >>> angles = np.random.uniform(low=-180.0, high=180.0, size=(num_samples, 3))\n    >>> noisy = angles + np.random.randn(num_samples, 3)\n    >>> euclidean(angles, noisy)                # distance per sample\n    array([0.88956871, 1.19727356, 1.5243858 , 0.68765523, 1.29007067])\n    >>> euclidean(angles, noisy, axis=0)        # distance per angle\n    array([1.36319772, 1.78554071, 1.28032688])\n    >>> euclidean(np.array([np.pi-0.01, 0.0, 0.0]), np.array([-np.pi+0.01, 0.0, 0.0]))\n    0.019999999999999574\n\n    \"\"\"\n    x, y = np.copy(x), np.copy(y)\n    if x.shape != y.shape:\n        raise ValueError(f\"Cannot compare x of shape {x.shape} and y of shape {y.shape}\")\n    differences = np.abs((x - y + np.pi) % (2.0*np.pi) - np.pi)\n    if x.ndim > 1 and 'axis' not in kwargs:\n        kwargs['axis'] = -1\n    return np.linalg.norm(differences, **kwargs)\n```\n\n## Test results\n\n- `PYTHONPATH=src:. python -m pytest tests/test_metrics.py tests/test_estimators.py -q` \u2192 **159 passed** (the 3 previously failing `TestAngular` tests now pass; `TestEuclidean` still passes).\n- `PYTHONPATH=src:. python -m pytest tests -q` \u2192 **245 passed**, no regressions.\n\nManual spot checks: `euclidean(zeros(3), ones(3)) == sqrt(3)`, `euclidean(ones(3), -ones(3)) == 2*sqrt(3)`, `euclidean([1,2,3],[4,5,6]) == 5.196152422706632`, shape mismatch raises `ValueError`, multi-dim default returns a per-sample array of shape `(N,)`, and `axis=0`/`axis=None` overrides are honoured.",
+     "type": "text"
+    }
+   ]
+  }
+ ]
+}
