@@ -41,3 +41,8 @@ first-was-wrong, first-was-incomplete, duplicate-work (two agents did the same t
 polish, changed-mind (a different design), other.
 
 This is separate because a useful overwrite can still mean the first agent's work was thrown away.
+
+## Changes after rating started
+
+- None to the labels or sample. Added `ownership.py`, a git blame check of all 181 overwrites, after the first
+  read showed events whose lines the named agent had not written. Its result decided 3 of the 4 artifact labels.
