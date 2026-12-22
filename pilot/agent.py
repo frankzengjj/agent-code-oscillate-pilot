@@ -7,6 +7,9 @@ split of design context is the mechanism the study tests. The +sib flag adds the
 parent's task and the siblings' assignments to each brief; +log adds a shared
 design log.
 
+After every change (and every merge) the harness tests the changed copy until one passes the
+round's required tests (`check`), and logs that moment. Only the +stop flag acts on it.
+
 Agent quota: the root may create max_agents - 1 descendants. A spawning agent with
 L levels below it and quota q may start k = min(max_children, q // L) children
 (at least 1), and splits its leftover quota evenly among them. So in forced mode
@@ -22,7 +25,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import RunSettings
 from .design_log import LOG_RULES, LOG_TOOLS, DesignLog
@@ -92,6 +95,10 @@ DELEGATION_FORCED = """Delegation is required for this run: before editing code 
 {k} subtask(s) and hand them out with one spawn_agents call. {sub_note}
 After they report back, check the merged result and fix what is left."""
 
+DELEGATION_PICK = """Delegation is required for this run: before editing code yourself, hand out subtasks
+with one spawn_agents call. You choose how many sub-agents to start, from 1 to {k}. {sub_note}
+After they report back, check the merged result and fix what is left."""
+
 SIBLING_CONTEXT = """
 
 --- Team context (shared with every sub-agent in this round) ---
@@ -104,6 +111,8 @@ All subtasks handed out in this round:
 
 FORCED_NUDGE = ("[harness] Delegation is required in this run. Call spawn_agents now with 2 or more "
                 "subtasks; you cannot edit files or finish until you have delegated.")
+PICK_NUDGE = ("[harness] Delegation is required in this run. Call spawn_agents now with 1 or more "
+              "subtasks; you cannot edit files or finish until you have delegated.")
 FORCED_AFTER_TURNS = 6   # forced mode: start reminding after this many turns without spawning
 
 
@@ -124,6 +133,7 @@ class AgentNode:
     final_report: str = ""
     quota: int = 0            # descendants this agent may still create
     task_text: str = ""
+    sandbox: Any = None       # this agent's own sandbox, while it runs
 
 
 class EpochTree:
@@ -131,7 +141,8 @@ class EpochTree:
 
     def __init__(self, settings: RunSettings, ws: Workspace, sandbox: Sandbox, llm: LLM, epoch: int,
                  traj_dir: Path, budget: tuple[float, int] | None = None,
-                 design_log: DesignLog | None = None):
+                 design_log: DesignLog | None = None,
+                 check: Callable[[str], bool] | None = None):
         self.s = settings
         self.cond = settings.cond
         self.ws = ws
@@ -144,16 +155,26 @@ class EpochTree:
         self.traj_dir = traj_dir
         self.nodes: dict[str, AgentNode] = {}
         self._lock = threading.Lock()
+        self._claimed = 1                 # agents started or about to start, root included
         # Agents that share one working copy change it one tool call at a time, and each change
         # is committed under its agent before the next starts, so every edit keeps its author.
         self._wt_lock = threading.RLock() if not self.cond.isolated_worktrees else None
         self.merge_results: list[dict] = []
+        self.check = check            # published commit -> does it pass this round's required tests?
+        self._check_lock = threading.Lock()
+        self._checked: set[str] = set()   # trees already tested this round
+        self.first_pass: dict | None = None
+        self.stop = threading.Event()     # +stop: set once a copy passes
+        if check is not None:
+            self._checked.add(ws.tree(ws.publish(ws.main)))   # the round's starting code fails
 
     # ---------------- public ----------------
     def run(self, root_task: str) -> AgentNode:
         root = self._new_node(f"e{self.epoch}:r", None, 0, self.ws.main, "root")
         root.quota = self.cond.max_agents - 1 if self.cond.max_depth > 0 else 0
         self._run_agent(root, root_task)
+        if self.stop.is_set():
+            self.ws.adopt(self.first_pass["commit"])
         return root
 
     def summary(self) -> dict:
@@ -171,9 +192,37 @@ class EpochTree:
             "budget_exhausted": self.budget.exhausted,
             "merges": len(self.merge_results),
             "merge_conflicts": sum(1 for m in self.merge_results if not m["ok"]),
+            "states_checked": max(0, len(self._checked) - 1),
+            "first_pass": self.first_pass,
+            "stopped": self.stop.is_set(),
         }
 
     # ---------------- internals ----------------
+    def _test_state(self, node: AgentNode, wt: Path) -> None:
+        """Test the copy's current commit, unless a copy already passed this round."""
+        if self.check is None or self.first_pass is not None:
+            return
+        with self._changing_files():
+            sha = self.ws.publish(wt)
+        usd, turns = self.budget.spent_usd, self.budget.turns   # what the round had spent by this change
+        with self._check_lock:
+            tree = self.ws.tree(sha)
+            if self.first_pass is not None or tree in self._checked:
+                return
+            self._checked.add(tree)
+            try:
+                passed = self.check(sha)
+            except Exception as e:   # a failed check must not end the agent
+                self.ws.log_event(type="check_error", epoch=self.epoch, commit=sha, error=repr(e)[:300])
+                return
+            if not passed:
+                return
+            self.first_pass = {"agent": node.id, "commit": sha, "usd": round(usd, 6), "turns": turns,
+                               "usd_when_known": round(self.budget.spent_usd, 6)}
+            self.ws.log_event(type="first_pass", epoch=self.epoch, **self.first_pass)
+            if self.s.stop_rule:
+                self.stop.set()
+
     def _changing_files(self):
         return self._wt_lock if self._wt_lock is not None else contextlib.nullcontext()
 
@@ -187,6 +236,10 @@ class EpochTree:
 
     def _allowed_children(self, node: AgentNode) -> int:
         levels_left = self.cond.max_depth - node.depth
+        if self.s.pick_size:
+            if levels_left <= 0 or node.spawned:
+                return 0
+            return max(0, min(self.cond.max_agents - 1, self.cond.max_agents - len(self.nodes)))
         if levels_left <= 0 or node.quota <= 0 or node.spawned:
             return 0
         return min(self.cond.max_children, max(1, node.quota // levels_left))
@@ -196,14 +249,17 @@ class EpochTree:
         k = self._allowed_children(node)
         delegation = ""
         if k > 0:
-            tmpl = DELEGATION_FORCED if self.s.spawn_mode == "forced" else DELEGATION_NATURAL
+            if self.s.pick_size:
+                tmpl = DELEGATION_PICK if node.depth == 0 else DELEGATION_NATURAL
+            else:
+                tmpl = DELEGATION_FORCED if self.s.spawn_mode == "forced" else DELEGATION_NATURAL
             sub = levels_left - 1
             sub_note = (f"Your sub-agents can delegate further, up to {sub} more level(s)." if sub > 0
                         else "Your sub-agents cannot delegate further.")
             delegation = tmpl.format(sub_note=sub_note, k=k)
         if self.design_log is not None:
             delegation += "\n" + LOG_RULES
-        return SYSTEM_TEMPLATE.format(agent_id=node.id, cwd=node.wt, delegation=delegation)
+        return SYSTEM_TEMPLATE.format(agent_id=node.id, cwd=node.sandbox.view(node.wt), delegation=delegation)
 
     def _tools(self, node: AgentNode) -> list[dict]:
         tools = BASE_TOOLS + ([SPAWN_TOOL] if self._allowed_children(node) > 0 else [])
@@ -216,12 +272,16 @@ class EpochTree:
 
     def _run_agent(self, node: AgentNode, task: str) -> None:
         node.task_text = task
+        node.sandbox = self.sandbox.for_agent(node.wt)
         system, tools = self._system(node), self._tools(node)
         messages: list[dict] = [{"role": "user", "content": self._brief(task)}]
         nudges = 0
         warned = False
         try:
             while True:
+                if self.stop.is_set():
+                    node.end_reason = "stopped"
+                    break
                 if node.turns >= self.s.max_turns_per_agent:
                     node.end_reason = "max_turns"
                     break
@@ -238,11 +298,14 @@ class EpochTree:
                 if stop == "refusal":
                     node.end_reason = "refusal"
                     break
+                if self.stop.is_set():      # passed while this call was running: don't act on it
+                    node.end_reason = "stopped"
+                    break
                 tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
                 if stop != "tool_use" or not tool_uses:
                     if self._must_spawn(node) and nudges < 2:
                         nudges += 1
-                        messages.append({"role": "user", "content": FORCED_NUDGE})
+                        messages.append({"role": "user", "content": self._nudge})
                         continue
                     node.final_report = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
                     node.end_reason = stop
@@ -253,18 +316,27 @@ class EpochTree:
                     results.append({"type": "text", "text": "[harness] This epoch's budget is almost used up. "
                                                             "Make your changes now and finish with a short report."})
                 elif self._must_spawn(node) and node.turns >= FORCED_AFTER_TURNS:
-                    results.append({"type": "text", "text": FORCED_NUDGE})
+                    results.append({"type": "text", "text": self._nudge})
                 messages.append({"role": "user", "content": results})
         except Exception as e:  # keep the run going; record the failure
             node.end_reason = f"error: {e!r}"[:500]
         finally:
             with self._changing_files():
                 self.ws.capture(node.wt, node.id, self.epoch, "final")
+            self._close_sandbox(node)
             self._save_trajectory(node, system, messages)
             self.ws.log_event(type="agent_end", agent=node.id, epoch=self.epoch, depth=node.depth,
                               turns=node.turns, tool_calls=node.tool_calls, edits=node.edits,
                               spawned=node.spawned, cost_usd=round(node.cost_usd, 5),
                               end_reason=node.end_reason)
+
+    def _close_sandbox(self, node: AgentNode) -> None:
+        if node.sandbox is not None and node.sandbox is not self.sandbox:
+            node.sandbox.close()
+
+    @property
+    def _nudge(self) -> str:
+        return PICK_NUDGE if self.s.pick_size else FORCED_NUDGE
 
     def _save_trajectory(self, node: AgentNode, system: str, messages: list[dict]) -> None:
         def ser(m):
@@ -277,6 +349,8 @@ class EpochTree:
     # ---------------- tools ----------------
     def _must_spawn(self, node: AgentNode) -> bool:
         """Forced (scripted) mode: an agent that may delegate must do so before editing or finishing."""
+        if self.s.pick_size:
+            return node.depth == 0 and self._allowed_children(node) > 0
         if self.s.spawn_mode != "forced":
             return False
         return self._allowed_children(node) > 0
@@ -290,14 +364,17 @@ class EpochTree:
                     "content": "Error: delegation is required first. Call spawn_agents before editing files."}
         if name in ("bash", "write_file", "edit_file"):
             with self._changing_files():
-                return self._run_tool(node, tu, name, inp, gated)
+                result = self._run_tool(node, tu, name, inp, gated)
+            if not gated:
+                self._test_state(node, node.wt)
+            return result
         return self._run_tool(node, tu, name, inp, gated)
 
     def _run_tool(self, node: AgentNode, tu: dict, name: str, inp: dict, gated: bool) -> dict:
         is_error = False
         try:
             if name == "bash":
-                r = self.sandbox.run(inp["command"], node.wt, self.s.bash_timeout_s)
+                r = node.sandbox.run(inp["command"], node.wt, self.s.bash_timeout_s)
                 out = f"[exit {r.returncode}]\n{r.output}"
             elif name == "read_file":
                 out = self._read(node, inp)
@@ -326,7 +403,7 @@ class EpochTree:
             else:
                 raise ValueError(f"Unknown tool {name}")
         except Exception as e:
-            out, is_error = f"Error: {e}", True
+            out, is_error = f"Error: {e}".replace(str(node.wt), node.sandbox.view(node.wt)), True
         if gated and name == "bash":
             discarded = self.ws.discard(node.wt)
             if discarded:
@@ -340,6 +417,9 @@ class EpochTree:
         return {"type": "tool_result", "tool_use_id": tu["id"], "content": out, "is_error": is_error}
 
     def _path(self, node: AgentNode, rel: str) -> Path:
+        inside = Path(node.sandbox.view(node.wt))   # agents may also give absolute paths
+        if Path(rel).is_relative_to(inside):
+            rel = str(Path(rel).relative_to(inside))
         p = (node.wt / rel).resolve()
         if node.wt.resolve() not in (p, *p.parents):
             raise ValueError("path escapes the repository")
@@ -370,15 +450,14 @@ class EpochTree:
     def _spawn(self, node: AgentNode, subtasks: list[dict]) -> str:
         if not subtasks:
             return "No subtasks given."
-        k = self._allowed_children(node)
-        with self._lock:
-            room = self.cond.max_agents - len(self.nodes)
-        k = min(k, room)
+        with self._lock:   # agents may spawn at the same time: claim places before starting any
+            k = min(self._allowed_children(node), self.cond.max_agents - self._claimed)
+            self._claimed += max(0, min(k, len(subtasks)))
         if k <= 0:
             return "Agent limit for this epoch reached; do the work yourself."
         dropped = max(0, len(subtasks) - k)
         subtasks = subtasks[:k]
-        leftover = node.quota - len(subtasks)
+        leftover = max(0, node.quota - len(subtasks))
         node.quota = 0
         with self._changing_files():
             self.ws.capture(node.wt, node.id, self.epoch, "pre_spawn")
@@ -404,6 +483,11 @@ class EpochTree:
             for j, (child, _) in enumerate(children):
                 self._run_agent(child, brief(j, [c for c, _ in children[:j]]))
 
+        if self.stop.is_set():
+            for child, _ in children:
+                if self.cond.isolated_worktrees:
+                    self.ws.drop_copy(node.wt, child.wt)
+            return "Stopped."
         parts = []
         for child, _ in children:
             part = f"## {child.id}: {child.task_title}\nEnded: {child.end_reason}\nReport:\n{child.final_report or '(none)'}"
@@ -412,12 +496,16 @@ class EpochTree:
                 m.update(parent=node.id, child=child.id, epoch=self.epoch)
                 self.merge_results.append(m)
                 self.ws.log_event(type="merge", **m)
+                if m["ok"] and not self.stop.is_set():
+                    self._test_state(node, node.wt)
                 if m["ok"]:
                     part += f"\nMerged into your copy:\n{m['stat'] or '(no changes)'}"
                 else:
                     part += (f"\nMERGE CONFLICT in {', '.join(m['conflicts'])}; these changes were NOT applied. "
                              f"Their diff:\n{self.ws.branch_diff(node.wt, m['branch'])}")
-                self.ws.remove_worktree(node.wt, child.wt)
+                self.ws.drop_copy(node.wt, child.wt)
+                if self.stop.is_set():
+                    break
             parts.append(part)
         if dropped > 0:
             parts.append(f"[harness] {dropped} subtask(s) were not started: you may start {k} sub-agent(s).")

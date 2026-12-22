@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import shutil
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -103,7 +104,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     stages = stages or [Stage("target", set(target_passed or ()))]
     run_dir.mkdir(parents=True, exist_ok=True)
     ws = Workspace.create(run_dir, start_dir)
-    reports = run_dir / "wt" / ".reports"  # inside the agents' mount, so the container can write it
+    reports = run_dir / "wt" / ".reports"  # inside the harness container's mount; agents don't see it
     traj_dir = run_dir / "trajectories"
     traj_dir.mkdir(exist_ok=True)
     logs = run_dir / "logs"
@@ -111,7 +112,24 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
     rng = random.Random(settings.seed)
     design_log = DesignLog(logs / "design_log.jsonl") if settings.design_log else None
 
+    def round_check(target: set[str], start: dict[str, str]):
+        """Does a commit pass every required test and break none that passed at the round's start?"""
+        passed_before = {t for t, o in start.items() if o == "passed"}
+
+        def check(sha: str) -> bool:
+            d = ws.export(sha, run_dir / "wt" / ".checks" / sha[:12])
+            t0 = time.time()
+            out = sandbox.run_tests(d, reports, settings.test_timeout_s)["outcomes"]
+            shutil.rmtree(d, ignore_errors=True)
+            missing = failing_targets(out, target)
+            broken = [t for t in passed_before if out.get(t) != "passed"]
+            ws.log_event(type="check", epoch=epoch, commit=sha, failing=len(missing), broken=len(broken),
+                         seconds=round(time.time() - t0, 1))
+            return not missing and not broken
+        return check
+
     def test() -> dict:
+        shutil.rmtree(ws.main / ".hypothesis", ignore_errors=True)
         r = sandbox.run_tests(ws.main, reports, settings.test_timeout_s)
         ws.after_harness_tests(ws.main)
         return r
@@ -190,7 +208,7 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
         just_updated = False
         n_before = n_passing(res["outcomes"], cur.target_passed)
         tree = EpochTree(settings, ws, sandbox, llm, epoch, traj_dir, budget=settings.budget_for(si + 1),
-                         design_log=design_log)
+                         design_log=design_log, check=round_check(cur.target_passed, res["outcomes"]))
         tree.run(task)
         res = test()
         n_after = n_passing(res["outcomes"], cur.target_passed)
@@ -198,6 +216,8 @@ def run_cell(settings: RunSettings, start_dir: Path, run_dir: Path, sandbox: San
             "stage": si + 1, "stage_p0": stage_rec["p0"], "stage_p_star": stage_rec["p_star"],
             "n_passed_before": n_before, "n_passed_after": n_after,
             "gap_after": len(failing_targets(res["outcomes"], cur.target_passed)),
+            "usd_after_pass": (round(tree.budget.spent_usd - tree.first_pass["usd"], 6)
+                               if tree.first_pass else None),
             "tests_total": res["n_total"], "test_returncode": res["returncode"],
             "elapsed_min": round((time.time() - t_start) / 60, 1),
         }
@@ -314,7 +334,8 @@ def main() -> None:
         settings.extra["milestones"] = [{"label": st.label, "p_star": len(st.target_passed)} for st in stages]
         print(f"chained run: {len(stages)} stages over {chain[0]['n_test_commits']} test-changing commits",
               flush=True)
-    # 2. Agents get a container that mounts only the worktrees (run/wt). Logs, trajectories
+    # 2. The harness's container mounts all working copies (run/wt); each agent gets its own
+    #    container with only its own copy (Sandbox.for_agent). Logs, trajectories
     #    and run metadata stay outside it, so agents can't read each other's transcripts.
     settings.deadline_min = args.deadline_min - (time.time() - t_process) / 60
     print(f"setup took {(time.time() - t_process) / 60:.1f} min; epochs may start for "

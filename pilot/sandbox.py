@@ -1,8 +1,10 @@
 """Where commands run: inside the SWE-CI task's Docker image, or locally for tests.
 
-The run directory is bind-mounted at the same path inside the container, so a
-worktree path means the same thing on the host and in the container. Git and
-file edits happen on the host; bash and pytest happen in the container.
+The harness has one container with all copies mounted at their host paths, for its own
+test runs. Every agent gets its own container that mounts only its own copy, always at
+AGENT_REPO, so agents cannot see each other's files or /tmp, and a path in a brief means
+the same for the agent that wrote it and the one that reads it. The harness's git and file
+edits happen on the host; bash and pytest happen in the containers.
 """
 
 from __future__ import annotations
@@ -15,6 +17,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_OUTPUT_CHARS = 12000
+AGENT_REPO = "/workspace/repo"
+# Hypothesis writes .hypothesis/ into the current directory by default, and with yarl's pytest.ini
+# that folder makes the next `pytest tests` fail to collect anything.
+TEST_ENV = {"HYPOTHESIS_STORAGE_DIRECTORY": "/tmp/hypothesis"}
 
 
 @dataclass
@@ -34,6 +40,14 @@ def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
 class Sandbox:
     def run(self, command: str, cwd: Path, timeout: int) -> CmdResult:  # pragma: no cover
         raise NotImplementedError
+
+    def for_agent(self, copy: Path) -> "Sandbox":
+        """A sandbox in which only `copy` is visible. The caller closes it."""
+        return self
+
+    def view(self, path: Path) -> str:
+        """`path` as commands inside the sandbox see it."""
+        return str(path)
 
     def close(self) -> None:
         pass
@@ -86,7 +100,7 @@ class LocalSandbox(Sandbox):
     def run(self, command: str, cwd: Path, timeout: int) -> CmdResult:
         try:
             p = subprocess.run(["bash", "-c", command], cwd=cwd, capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout, env={**os.environ, **TEST_ENV})
             return CmdResult(p.returncode, _truncate(p.stdout + p.stderr))
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -94,29 +108,38 @@ class LocalSandbox(Sandbox):
 
 
 class DockerSandbox(Sandbox):
-    """One long-lived container per run, with the run directory mounted at the same path.
+    """One long-lived container with one directory mounted, at the same path unless `target` is given.
 
     The container has no network: agents must not be able to fetch the project's
     upstream code (which contains the answer). Only the workspace is mounted; the
     target commit and the dataset stay outside the container.
     """
 
-    def __init__(self, image: str, mount_dir: Path, network: str = "none"):
+    def __init__(self, image: str, mount_dir: Path, network: str = "none", target: str | None = None):
         self.image = image
         self.mount_dir = mount_dir.resolve()
+        self.target = target or str(self.mount_dir)
+        self.network = network
         self.name = f"pilot-{uuid.uuid4().hex[:10]}"
         uid, gid = os.getuid(), os.getgid()
         subprocess.run([
             "docker", "run", "-d", "--init", "--rm", "--name", self.name, "--network", network,
             "--user", f"{uid}:{gid}", "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1",
-            "-v", f"{self.mount_dir}:{self.mount_dir}",
+            *(x for k, v in TEST_ENV.items() for x in ("-e", f"{k}={v}")),
+            "-v", f"{self.mount_dir}:{self.target}",
             "--entrypoint", "tail", image, "-f", "/dev/null",
         ], check=True, capture_output=True, text=True)
+
+    def for_agent(self, copy: Path) -> "DockerSandbox":
+        return DockerSandbox(self.image, copy, self.network, target=AGENT_REPO)
+
+    def view(self, path: Path) -> str:
+        return str(Path(self.target) / Path(path).resolve().relative_to(self.mount_dir))
 
     def run(self, command: str, cwd: Path, timeout: int) -> CmdResult:
         try:
             p = subprocess.run(
-                ["docker", "exec", "-w", str(cwd.resolve()), self.name, "bash", "-c", command],
+                ["docker", "exec", "-w", self.view(cwd), self.name, "bash", "-c", command],
                 capture_output=True, text=True, timeout=timeout)
             return CmdResult(p.returncode, _truncate(p.stdout + p.stderr))
         except subprocess.TimeoutExpired:

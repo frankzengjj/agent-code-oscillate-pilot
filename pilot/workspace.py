@@ -1,4 +1,9 @@
-"""Git workspace with per-agent worktrees and an edit log with author attribution.
+"""Git workspace with per-agent copies and an edit log with author attribution.
+
+Each isolated agent works in its own clone of its parent's copy, with no remote, so git
+inside it shows only the history the agent started from and its own work. The harness
+collects every agent's commits in a separate bare repository (store.git) that no agent's
+container mounts; history.bundle is made from it.
 
 Every tool call that can change files is followed by `capture()`, which commits
 whatever changed under the calling agent's name and appends one record per
@@ -11,7 +16,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import tarfile
+import io
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,7 +72,8 @@ def parse_u0_diff(diff: str) -> dict[str, dict[str, list[str]]]:
 @dataclass
 class Workspace:
     root: Path                 # run directory (mounted into the container)
-    main: Path                 # main worktree
+    main: Path                 # main copy
+    store: Path                # bare repository with every agent's commits; never shown to agents
     edits_path: Path
     events_path: Path
 
@@ -88,7 +97,33 @@ class Workspace:
         _git(main, "commit", "-q", "-m", "base", env=_author_env("base"))
         logs = root / "logs"
         logs.mkdir(exist_ok=True)
-        return cls(root=root, main=main, edits_path=logs / "edits.jsonl", events_path=logs / "events.jsonl")
+        store = root / "store.git"
+        _git(root, "init", "-q", "--bare", "-b", "main", str(store))
+        ws = cls(root=root, main=main, store=store, edits_path=logs / "edits.jsonl",
+                 events_path=logs / "events.jsonl")
+        ws.publish(main)
+        return ws
+
+    def publish(self, wt: Path) -> str:
+        """Copy the commits behind `wt`'s HEAD to the store; returns the HEAD commit."""
+        branch = "main" if wt == self.main else f"agents/{wt.name}"
+        sha = self.head(wt)
+        # a ref per state keeps a commit in the bundle even if the agent later moves its
+        # branch away from it (e.g. git reset/checkout in bash); the replay needs it
+        _git(wt, "push", "-q", "--no-verify", str(self.store), f"+HEAD:refs/heads/{branch}", f"+HEAD:refs/edits/{sha}")
+        return sha
+
+    def tree(self, sha: str) -> str:
+        return _git(self.store, "rev-parse", f"{sha}^{{tree}}").stdout.strip()
+
+    def export(self, sha: str, dest: Path) -> Path:
+        """Write the files of a published commit to `dest`, without git data."""
+        shutil.rmtree(dest, ignore_errors=True)
+        dest.mkdir(parents=True)
+        data = subprocess.run(["git", "archive", sha], cwd=self.store, check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            tar.extractall(dest, filter="data")
+        return dest
 
     def after_harness_tests(self, wt: Path) -> list[str]:
         """Called after the harness itself runs the tests, when all agent work is committed.
@@ -127,6 +162,7 @@ class Workspace:
             if changed:
                 _git(self.main, "commit", "-q", "--no-verify", "-m", f"harness: tests for {label}",
                      env=_author_env("harness"))
+                self.publish(self.main)
             self.log_event(type="tests_replaced", label=label, files_changed=len(changed))
             return len(changed)
 
@@ -149,10 +185,7 @@ class Workspace:
                 return [], reverted
             files = parse_u0_diff(diff)
             _git(wt, "commit", "-q", "--no-verify", "-m", f"{agent_id}: {tool}", env=_author_env(agent_id))
-            sha = self.head(wt)
-            # a ref per edit commit keeps it in history.bundle even if the agent later moves
-            # its branch away from it (e.g. git reset/checkout in bash); the replay needs it
-            _git(wt, "update-ref", f"refs/edits/{sha}", sha)
+            sha = self.publish(wt)
             with self.edits_path.open("a") as f:
                 for path, ch in files.items():
                     self._seq += 1
@@ -180,19 +213,37 @@ class Workspace:
             _git(wt, "clean", "-fdq", "--", *PROTECTED_DIRS, check=False)
         return touched
 
-    # ---------- worktrees ----------
+    # ---------- copies ----------
     def fork(self, parent_wt: Path, child_id: str, epoch: int) -> Path:
+        """A separate repository holding the parent's current code and its history, nothing else.
+
+        Fetching HEAD copies only the commits reachable from it (a plain local clone would also
+        copy unreachable objects, which `git fsck` can list), and leaves no remote behind.
+        """
         with self._lock:
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", child_id)
             path = self.root / "wt" / safe
-            branch = f"agents/{safe}"
-            _git(parent_wt, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
+            path.mkdir(parents=True)
+            _git(path, "init", "-q", "-b", "main")
+            _git(path, "fetch", "-q", "--no-tags", str(parent_wt), "HEAD")
+            _git(path, "reset", "-q", "--hard", "FETCH_HEAD")
+            (path / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+            # files the harness's test runs generate are ignored in every copy
+            exclude = parent_wt / ".git" / "info" / "exclude"
+            if exclude.exists():
+                (path / ".git" / "info").mkdir(exist_ok=True)
+                shutil.copyfile(exclude, path / ".git" / "info" / "exclude")
             return path
 
     def merge(self, parent_wt: Path, child_wt: Path, parent_id: str) -> dict:
-        """Merge a child's branch into the parent's worktree. Aborts on conflict."""
+        """Merge a child's work into the parent's copy. Aborts on conflict.
+
+        The child's branch stays in the parent's copy until `drop_copy`, for `branch_diff`.
+        """
         with self._lock:
-            branch = _git(child_wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            branch = f"agents/{child_wt.name}"
+            _git(parent_wt, "fetch", "-q", "--no-tags", str(child_wt), f"+HEAD:refs/heads/{branch}")
+            (parent_wt / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
             before = self.head(parent_wt)
             stat = _git(parent_wt, "diff", "--stat", f"{before}...{branch}").stdout.strip()
             p = _git(parent_wt, "merge", "--no-ff", "--no-edit", "-m", f"merge {branch}", branch,
@@ -201,11 +252,30 @@ class Workspace:
                 conflicts = _git(parent_wt, "diff", "--name-only", "--diff-filter=U").stdout.split()
                 _git(parent_wt, "merge", "--abort", check=False)
                 return {"ok": False, "branch": branch, "conflicts": conflicts, "stat": stat}
-            return {"ok": True, "branch": branch, "conflicts": [], "stat": stat}
+            return {"ok": True, "branch": branch, "conflicts": [], "stat": stat,
+                    "commit": self.publish(parent_wt)}
 
-    def remove_worktree(self, parent_wt: Path, child_wt: Path) -> None:
+    def adopt(self, sha: str) -> bool:
+        """Make a published commit the main copy's code (stop rule: the copy that passed first)."""
         with self._lock:
-            _git(parent_wt, "worktree", "remove", "--force", str(child_wt), check=False)
+            _git(self.main, "fetch", "-q", "--no-tags", str(self.store), f"refs/edits/{sha}")
+            (self.main / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+            p = _git(self.main, "merge", "-q", "--ff-only", sha, check=False)
+            if p.returncode != 0:
+                p = _git(self.main, "merge", "-q", "--no-edit", "-m", f"adopt {sha[:12]}", sha,
+                         env=_author_env("harness"), check=False)
+                if p.returncode != 0:
+                    _git(self.main, "merge", "--abort", check=False)
+            ok = p.returncode == 0
+            if ok:
+                self.publish(self.main)
+            self.log_event(type="adopt", commit=sha, ok=ok)
+            return ok
+
+    def drop_copy(self, parent_wt: Path, child_wt: Path) -> None:
+        with self._lock:
+            _git(parent_wt, "branch", "-q", "-D", f"agents/{child_wt.name}", check=False)
+            shutil.rmtree(child_wt, ignore_errors=True)
 
     def branch_diff(self, parent_wt: Path, branch: str, limit: int = 6000) -> str:
         d = _git(parent_wt, "diff", f"HEAD...{branch}", check=False).stdout

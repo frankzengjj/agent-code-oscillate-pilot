@@ -10,6 +10,10 @@ A condition id may carry flags, e.g. "C3+sib+log":
         its siblings' assignments (and the reports of siblings that already finished).
   +log  shared design log: agents record structural decisions with a reason, every
         brief includes the log, and reversing a logged decision must be logged first.
+  +stop stop rule: the harness stops the whole tree as soon as one agent's copy passes the
+        round's required tests and breaks none that passed before, and keeps that copy.
+  +pick tree picks its size: the root must delegate but chooses how many sub-agents to
+        start; they may delegate or not, up to the condition's agent and depth limits.
 """
 
 from __future__ import annotations
@@ -47,7 +51,8 @@ CONDITIONS: dict[str, Condition] = {
                     concurrent=True),
 }
 
-FLAGS = {"sib": "sibling context shown", "log": "shared design log"}
+FLAGS = {"sib": "sibling context shown", "log": "shared design log",
+         "stop": "stop at the first passing copy", "pick": "agents choose the team size"}
 
 
 def parse_condition(cid: str) -> tuple[Condition, frozenset[str]]:
@@ -59,6 +64,8 @@ def parse_condition(cid: str) -> tuple[Condition, frozenset[str]]:
         raise ValueError(f"unknown condition flag(s) {sorted(unknown)}; known: {sorted(FLAGS)}")
     if "sib" in flags and CONDITIONS[base].max_depth == 0:
         raise ValueError("+sib needs a condition with sub-agents")
+    if "pick" in flags and CONDITIONS[base].max_depth == 0:
+        raise ValueError("+pick needs a condition with sub-agents")
     return CONDITIONS[base], frozenset(flags)
 
 
@@ -112,6 +119,14 @@ class RunSettings:
     @property
     def design_log(self) -> bool:
         return "log" in self.flags
+
+    @property
+    def stop_rule(self) -> bool:
+        return "stop" in self.flags
+
+    @property
+    def pick_size(self) -> bool:
+        return "pick" in self.flags
 
     def budget_for(self, stage: int) -> tuple[float, int]:
         """(USD, turns) for one epoch of the given 1-based stage."""

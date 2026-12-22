@@ -405,8 +405,27 @@ def anc_staged(epochs: list[dict]) -> float | None:
     return sum(vals) / len(vals) if vals else None
 
 
+def after_pass(epochs: list[dict]) -> dict:
+    """Spend after the first copy passed the round's required tests, over solved rounds where
+    that moment is known (runs from before the harness logged it have none)."""
+    solved = [ep for ep in epochs if ep.get("gap_after") == 0]
+    known = [ep for ep in solved if ep.get("first_pass")]
+    if not known:
+        return {}
+    usd, after = sum(ep["cost_usd"] for ep in known), sum(ep["usd_after_pass"] for ep in known)
+    return {
+        "rounds_solved": len(solved), "rounds_with_first_pass": len(known),
+        "rounds_passed_then_lost": sum(1 for ep in epochs if ep.get("first_pass") and ep.get("gap_after")),
+        "usd_after_pass_per_solved_round": round(after / len(known), 5),
+        "share_after_pass": round(after / usd, 3) if usd else None,
+        "agents_per_round": round(sum(ep["n_agents"] for ep in epochs) / len(epochs), 2),
+    }
+
+
 def _run_repo(run_dir: Path, tmp: Path) -> Path | None:
     """The run's git repository: the live one, or a clone of the saved bundle."""
+    if (run_dir / "store.git").exists():
+        return run_dir / "store.git"
     if (run_dir / "wt" / "main" / ".git").exists():
         return run_dir / "wt" / "main"
     if (run_dir / "history.bundle").exists():
@@ -479,6 +498,7 @@ def compute_run_metrics(run_dir: Path, min_lines: int = 1) -> dict:
         "stage_by_epoch": [ep.get("stage", 1) for ep in epochs],
         "cost_usd": round(cost, 3),
         "spend_per_solved_stage": round(cost / solved, 4) if solved else None,
+        **after_pass(epochs),
         "llm_calls": len(calls),
         "tokens": dict(usage),
     }

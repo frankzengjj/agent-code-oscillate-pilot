@@ -22,7 +22,7 @@ class Run:
     def undos(self, history=True):
         import json
         edits = [json.loads(x) for x in self.ws.edits_path.read_text().splitlines()]
-        found = detect_undos(edits, repo=self.ws.main if history else None)
+        found = detect_undos(edits, repo=self.ws.store if history else None)
         return [(u.kind, u.by_agent, u.of_agent, u.n_lines) for u in found if u.cross_agent]
 
 

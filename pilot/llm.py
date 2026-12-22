@@ -131,7 +131,7 @@ class LLM:
         with self._lock, self.log_path.open("a") as f:
             f.write(json.dumps({
                 "agent": agent_id, "epoch": epoch, "stop_reason": resp.stop_reason,
-                "usage": usage, "cost_usd": round(cost, 6), "latency_s": round(time.time() - t0, 2),
+                "usage": usage, "cost_usd": round(cost, 6), "latency_s": round(time.time() - t0, 2), "t": round(time.time(), 2),
             }) + "\n")
         return list(resp.content), resp.stop_reason, usage, cost
 
